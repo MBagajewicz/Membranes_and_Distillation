@@ -43,7 +43,7 @@ def energy_bulk_props(sim):
     return props
 
 
-def thermo_reuse(sim, attr, components, P, T, Z, force_gas, NCells, com_transporte=True):
+def thermo_reuse(sim, attr, components, P, T, Z, force_gas, NCells, with_transport=True):
     """Reuse a cached CoolProp property object across the outer iterations
     of one candidate (updating P/T/Z in place via set_conditions) instead of
     rebuilding the NStates AbstractState objects every iteration. Rebuilt
@@ -52,7 +52,7 @@ def thermo_reuse(sim, attr, components, P, T, Z, force_gas, NCells, com_transpor
     Contract with the simulator (28-Nov-2026, review of 24-Nov, item 12; list checked on the syntax tree):
     reads `sim.eospackage`, `sim.transport_table`, `sim.transport_fallback` and the object stored in `sim.<attr>`;
     calls `sim._energy_bulk_props`. Writes `sim.<attr>` (`_thermo_ret_cache`, `_thermo_perm_cache`,
-    `_thermo_memb_cache`, `_thermo_ponta_cache`), reused in the next pass.
+    `_thermo_memb_cache`, `_thermo_tip_cache`), reused in the next pass.
     """
     want = sim._energy_bulk_props()
     obj = getattr(sim, attr, None)
@@ -70,11 +70,11 @@ def thermo_reuse(sim, attr, components, P, T, Z, force_gas, NCells, com_transpor
     # Re-installed on every call, not only on rebuild: the table is a property
     # of the SCENARIO, and a cached object may have been built before it was
     # attached to the simulator.
-    # 16-Oct-2026: without a table, `transport_fallback` (condutividade_parcial) supplies the U when a component has
+    # 16-Oct-2026: without a table, `transport_fallback` (partial_conductivity) supplies the U when a component has
     # no conductivity model in CoolProp; it is None otherwise, which keeps the old behaviour.
-    # 25-Nov-2026 (SS3dy; item 3 of the review of 24-Nov): com_transporte=False for the objects whose viscosity and
+    # 25-Nov-2026 (SS3dy; item 3 of the review of 24-Nov): with_transport=False for the objects whose viscosity and
     # conductivity nobody reads. U uses only retentate and permeate; membrane and tip enter with enthalpy and c_p, and
     # the table was queried for them at every update without the number being used.
     obj.transport_source = ((getattr(sim, "transport_table", None)
-                             or getattr(sim, "transport_fallback", None)) if com_transporte else None)
+                             or getattr(sim, "transport_fallback", None)) if with_transport else None)
     return obj

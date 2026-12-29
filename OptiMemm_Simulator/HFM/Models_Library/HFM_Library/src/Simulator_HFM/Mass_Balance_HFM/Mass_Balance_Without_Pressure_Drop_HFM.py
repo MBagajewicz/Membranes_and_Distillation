@@ -17,8 +17,8 @@
 
 import numpy as np
 from ..Simulation_Deadline import check as _deadline_check
-from ..falhas import RungNotConverged
-from ..segunda_ordem import q_volume, q_volumes
+from ..failures import RungNotConverged
+from ..second_order import q_volume, q_volumes
 from scipy.sparse import lil_matrix
 from scipy.optimize import brentq
 
@@ -33,7 +33,7 @@ _DAMP_CEILING_RECOVERY_RUN = 50
 # the ratchet has been the only schedule in use). The old branch is in git history.
 
 # ------------------------------------------------------------------
-# Marching solver (`marcha_implicita`): outer loop by Newton (01-Dec-2026, SS3eo, decision D20).
+# Marching solver (`implicit_march`): outer loop by Newton (01-Dec-2026, SS3eo, decision D20).
 #
 # Until 30-Nov-2026 the outer loop on the permeate composition was a damped fixed point in two phases with a dead-zone
 # index (kstag: the first node with total permeate <= 0). Two defects, measured
@@ -124,7 +124,7 @@ def implicit_permeation_cell(F, qa, pr, c):
     return qa * (pr * F - c * S) / (S + qa * pr)
 
 
-def _celula_e_derivadas(F, qa, pr, c):
+def _cell_and_derivatives(F, qa, pr, c):
     """Implicit cell (`implicit_permeation_cell`) and its derivatives dM/dF and dM/dc, (nc, nc) each.
 
     With S the outgoing retentate flow, the closed form M_i(S) = qa_i (pr_i F_i - c_i S)/(S + qa_i pr_i) gives the partial
@@ -143,7 +143,7 @@ def _celula_e_derivadas(F, qa, pr, c):
     return M, dMdF, dMdc
 
 
-def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, it_phase2, res_accept,
+def implicit_march(owner, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, it_phase2, res_accept,
                      phiR=None, phiP=None, cR=None, cP=None):
     """Countercurrent solve: implicit forward march, volume by volume, with Newton on the permeate composition.
 
@@ -152,7 +152,7 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
     volume k and solves its flux implicitly (`implicit_permeation_cell`), which keeps the retentate positive and absorbs
     the large gain Q A P_R inside the cell; the permeate is the cumulative sum of the fluxes from the tip, and G(u) is its
     composition. The outer loop solves H(u) = G(u) - u = 0 by Newton with the analytic Jacobian dG/du, propagated along
-    the same march (`_celula_e_derivadas`), a dense LU of size N*nc, and a backtracking line search that also requires a
+    the same march (`_cell_and_derivatives`), a dense LU of size N*nc, and a backtracking line search that also requires a
     positive permeate at every node. The Newton step keeps sum_i u_k,i = 1, because sum_i G_k,i = 1.
 
     Driving force of volume k+1 (cell index k): partial pressures pr = P_R[k+1], c = P_P[k] u[k]; fugacity
@@ -162,69 +162,69 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
     tol: Newton stops on max|H| < tol (march_tol, a composition). it_phase1 and it_phase2 are kept in the signature for
     the callers and are not used (the two-phase fixed point was replaced on 01-Dec-2026, SS3eo). The result is accepted
     only if the flux residual of the reconstructed flows is below res_accept; otherwise RuntimeError, and the caller goes
-    on (least squares, or the next rung). Writes `dono.last_march_exit` and `dono.last_FMemb`. Returns (x, FR, FP, xR, xPc).
+    on (least squares, or the next rung). Writes `owner.last_march_exit` and `owner.last_FMemb`. Returns (x, FR, FP, xR, xPc).
     """
     fug = phiR is not None
-    medio = cR is not None
-    # COMPOSICAO_PONTA = 'ytip_ultimo' (17-Dec-2026, SS3fa): G of the last volume is (y[N-1] + y_tip)/2, with y_tip of the
+    mean = cR is not None
+    # TIP_COMPOSITION = 'ytip_last' (17-Dec-2026, SS3fa): G of the last volume is (y[N-1] + y_tip)/2, with y_tip of the
     # retentate leaving the march (node N) and the nodal phi of the pass; dG/du gets dy_tip/dF_R[N] dF_R[N]/du
-    ytip = medio and bool(getattr(dono, "ytip_ultimo", False))
-    # COMPOSICAO_PONTA = 'meio_volume' (21-Dec-2026, SS3fj): G of every volume is (y[k] + y[k+1])/2, the compositions of
-    # its two nodes, with y[N] = y_tip; without y_tip, the mean of the flows (as composicoes_medias)
-    meio = ytip and bool(getattr(dono, "meio_volume", False))
+    ytip = mean and bool(getattr(owner, "ytip_last", False))
+    # TIP_COMPOSITION = 'half_volume' (21-Dec-2026, SS3fj): G of every volume is (y[k] + y[k+1])/2, the compositions of
+    # its two nodes, with y[N] = y_tip; without y_tip, the mean of the flows (as mean_compositions)
+    half = ytip and bool(getattr(owner, "half_volume", False))
     if ytip:
-        from ..segunda_ordem import ytip_do_retentado, q_ponta
-        _phn = getattr(dono, "phi_nos", None)
+        from ..second_order import ytip_from_retentate, q_tip
+        _phn = getattr(owner, "phi_nodes", None)
         _phRN = None if _phn is None else np.asarray(_phn[0], dtype=float)[NCells]
         _phPN = None if _phn is None else np.asarray(_phn[1], dtype=float)[NCells]
 
-        def _y_tip(FRN, derivada):
-            return ytip_do_retentado(FRN, PR[NCells], PP[NCells], q_ponta(Q), _phRN, _phPN, derivada=derivada)
+        def _y_tip(FRN, derivative):
+            return ytip_from_retentate(FRN, PR[NCells], PP[NCells], q_tip(Q), _phRN, _phPN, derivative=derivative)
     N = NCells
     n = N * nc
     eps = 1e-300
 
-    def coeficientes(k):
+    def coefficients(k):
         """(flux factor, qa, pr, weight of u) of volume k+1."""
-        if medio:
+        if mean:
             return 2.0, 0.5 * q_volume(Q, k) * AREA[k], cR[k], cP[k]
         if fug:
             return 1.0, Q * AREA[k], phiR[k + 1] * PR[k + 1], phiP[k] * PP[k]
         return 1.0, Q * AREA[k], PR[k + 1], PP[k] * np.ones(nc)
 
-    def march(U, com_derivada):
+    def march(U, with_derivative):
         """One march for the permeate composition U (N, nc): fluxes M, permeate FP, G(U), permeate sums and dG/du."""
         M = np.zeros((N, nc))
         F = FFeed.copy()
-        dF = np.zeros((nc, n)) if com_derivada else None      # dF_R/du of the retentate entering the volume
-        dM = np.zeros((N, nc, n)) if com_derivada else None
+        dF = np.zeros((nc, n)) if with_derivative else None      # dF_R/du of the retentate entering the volume
+        dM = np.zeros((N, nc, n)) if with_derivative else None
         for k in range(N):
-            fator, qa, pr, w = coeficientes(k)
+            factor, qa, pr, w = coefficients(k)
             c = w * U[k]
-            if com_derivada:
-                m, dMdF, dMdc = _celula_e_derivadas(F, qa, pr, c)
+            if with_derivative:
+                m, dMdF, dMdc = _cell_and_derivatives(F, qa, pr, c)
                 d = dMdF @ dF
                 d[:, k * nc:(k + 1) * nc] += dMdc * w[None, :]
-                dM[k] = fator * d
+                dM[k] = factor * d
                 dF = dF - dM[k]
             else:
                 m = implicit_permeation_cell(F, qa, pr, c)
-            M[k] = fator * m
+            M[k] = factor * m
             F = F - M[k]
         FP = np.zeros((N + 1, nc))
         FP[:N] = np.cumsum(M[::-1], axis=0)[::-1]
-        mP = FP[:N] + FP[1:N + 1] if medio else FP[:N]
+        mP = FP[:N] + FP[1:N + 1] if mean else FP[:N]
         s = mP.sum(axis=1)
         G = mP / np.where(s > 0, s, 1.0)[:, None]
         yN = dyt = None
         yt = None
         if ytip and s[N - 1] > 0:
-            yt, dyt = _y_tip(F, com_derivada)
-            if yt is not None and not meio:
+            yt, dyt = _y_tip(F, with_derivative)
+            if yt is not None and not half:
                 yN = G[N - 1].copy()
                 g = 0.5 * (yN + yt)
                 G[N - 1] = g / g.sum()
-        nodal = meio and yt is not None
+        nodal = half and yt is not None
         if nodal:
             sn = FP[:N].sum(axis=1)
             if np.any(sn <= 0.0):
@@ -234,7 +234,7 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
                 G = 0.5 * (yn[:-1] + yn[1:])
                 G = G / G.sum(axis=1)[:, None]
         J = None
-        if com_derivada:
+        if with_derivative:
             dFP = np.zeros((N + 1, nc, n))
             dFP[:N] = np.cumsum(dM[::-1], axis=0)[::-1]
             if nodal:
@@ -245,7 +245,7 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
                 for k in range(N):
                     J[k * nc:(k + 1) * nc] = 0.5 * (dy[k] + dy[k + 1])
                 return M, FP, G, s, J
-            dm = dFP[:N] + dFP[1:N + 1] if medio else dFP[:N]
+            dm = dFP[:N] + dFP[1:N + 1] if mean else dFP[:N]
             J = np.zeros((n, n))
             for k in range(N):
                 J[k * nc:(k + 1) * nc] = ((np.eye(nc) - np.outer(G[k], np.ones(nc))) @ dm[k]) / s[k]
@@ -257,23 +257,23 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
 
     U = np.tile(FFeed / max(FFeed.sum(), eps), (N, 1))
     hist = []
-    saida = "exhausted"
+    output = "exhausted"
     for _ in range(_MARCH_NEWTON_MAXIT):
         _deadline_check()   # per-candidate wall-clock budget
         M, FP, G, s, J = march(U, True)
         if np.any(s <= 0.0):
-            saida = "nonpositive permeate"
+            output = "nonpositive permeate"
             break
         H = (G - U).ravel()
         nr = float(np.max(np.abs(H)))
         hist.append(nr)
         if nr < tol:
-            saida = "converged"
+            output = "converged"
             break
         try:
             du = np.linalg.solve(J - np.eye(n), -H)
         except np.linalg.LinAlgError:
-            saida = "singular"
+            output = "singular"
             break
         a = 1.0
         while a >= _MARCH_NEWTON_MIN_STEP:
@@ -283,11 +283,11 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
                 break
             a *= 0.5
         if a < _MARCH_NEWTON_MIN_STEP:
-            saida = "line search"
+            output = "line search"
             break
         U = Ut
-    dono.last_march_exit = {
-        "method": "newton", "exit": saida, "iters": len(hist),
+    owner.last_march_exit = {
+        "method": "newton", "exit": output, "iters": len(hist),
         "residual": hist[-1] if hist else float("inf"), "tol": tol,
     }
     M, FP, _, _, _ = march(U, False)
@@ -300,10 +300,10 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
     FPp = np.maximum(FP, 0.0)
     xR = FRp / np.maximum(FRp.sum(1), eps)[:, None]
     xPc = FPp / np.maximum(FPp.sum(1), eps)[:, None]
-    if medio:
-        from ..segunda_ordem import composicoes_medias
+    if mean:
+        from ..second_order import mean_compositions
         _yt = _y_tip(FR[N], False)[0] if ytip else None
-        _xRm, _yPm, _sR, _sP = composicoes_medias(FR, FP, _yt, nos=meio)
+        _xRm, _yPm, _sR, _sP = mean_compositions(FR, FP, _yt, nodal=half)
         Mm = q_volumes(Q) * AREA[:, None] * (cR * _xRm - cP * _yPm)
     elif fug:
         Mm = Q * AREA[:, None] * (
@@ -314,10 +314,10 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
             PR[1:N + 1, None] * xR[1:N + 1]
             - PP[0:N, None] * xPc[0:N])
     res_act = float(np.max(np.abs(M - Mm)) / max(FFeed.max(), 1e-30))
-    if saida != "converged" or not np.isfinite(res_act) or res_act > res_accept:
-        rotulo = "marching fast path (fugacity)" if fug else "marching fast path"
+    if output != "converged" or not np.isfinite(res_act) or res_act > res_accept:
+        label = "marching fast path (fugacity)" if fug else "marching fast path"
         # RungNotConverged (a RuntimeError) since 03-Dec-2026, task 16: the solver catches only this failure of the march.
-        raise RungNotConverged(f"{rotulo} [{saida}] residual {res_act:.2e} above acceptance {res_accept:.0e}")
+        raise RungNotConverged(f"{label} [{output}] residual {res_act:.2e} above acceptance {res_accept:.0e}")
 
     sol = np.zeros((N + 1, 2 * nc))
     sol[:, :nc] = FR
@@ -325,7 +325,7 @@ def marcha_implicita(dono, FFeed, Q, AREA, PR, PP, NCells, nc, tol, it_phase1, i
     x = sol.reshape(-1)
     FMemb_saved = np.zeros((N + 1, nc))
     FMemb_saved[1:N + 1, :] = M
-    dono.last_FMemb = FMemb_saved
+    owner.last_FMemb = FMemb_saved
     return x, FR, FP, xR, xPc
 
 
@@ -354,26 +354,26 @@ class MassBalanceWithoutPressureDropHFM:
 
         self.scale_comp = np.maximum(self.FFeed, self.eps)
 
-        # Axial scheme (Second-Order branch, 26-Oct-2026; see segunda_ordem.py). The simulator sets it after building;
+        # Axial scheme (Second-Order branch, 26-Oct-2026; see second_order.py). The simulator sets it after building;
         # the default is the usual one.
-        self.segunda_ordem = False
-        self.media_P = "integral"
-        self.corte_rigidez = None
-        self.ytip_ultimo = False   # COMPOSICAO_PONTA = 'ytip_ultimo' (SS3fa); the simulator sets it
-        self.meio_volume = False   # COMPOSICAO_PONTA = 'meio_volume' (SS3fj); the simulator sets it
+        self.second_order = False
+        self.mean_P_rule = "integral"
+        self.stiffness_cutoff = None
+        self.ytip_last = False   # TIP_COMPOSITION = 'ytip_last' (SS3fa); the simulator sets it
+        self.half_volume = False   # TIP_COMPOSITION = 'half_volume' (SS3fj); the simulator sets it
 
-    def _forca_media(self, FR, FP):
+    def _mean_driving_force(self, FR, FP):
         """(dR, dP) of the mean state per volume, (N, nc) each, in Pa, with the current pressures of the module."""
-        from ..segunda_ordem import forca_motriz
-        dR, dP, _rig = forca_motriz(FR, FP, self.PRetCell, self.PPermCell, self.Permeance, self.geom.AREA_SEG,
-                                    modo_P=self.media_P, corte_rigidez=self.corte_rigidez, ytip_ultimo=self.ytip_ultimo,
-                                    meio_volume=self.meio_volume)
+        from ..second_order import driving_force
+        dR, dP, _stiff = driving_force(FR, FP, self.PRetCell, self.PPermCell, self.Permeance, self.geom.AREA_SEG,
+                                    mode_P=self.mean_P_rule, stiffness_cutoff=self.stiffness_cutoff, ytip_last=self.ytip_last,
+                                    half_volume=self.half_volume)
         return dR, dP
 
-    def _coef_medios(self):
+    def _mean_coefs(self):
         """Mean-state coefficients (cR, cP) of each volume for the march, from the current pressures."""
-        from ..segunda_ordem import coeficientes_medios
-        return coeficientes_medios(self.PRetCell, self.PPermCell, nc=self.nc, modo_P=self.media_P)
+        from ..second_order import mean_coefficients
+        return mean_coefficients(self.PRetCell, self.PPermCell, nc=self.nc, mode_P=self.mean_P_rule)
 
 
     def residuals(self, x):
@@ -419,8 +419,8 @@ class MassBalanceWithoutPressureDropHFM:
         Res_Vec[i:i+nc] = (FPerm_Comp[NCells]) / scale_comp
         i += nc
 
-        if self.segunda_ordem:
-            _dR, _dP = self._forca_media(FRet_Comp, FPerm_Comp)
+        if self.second_order:
+            _dR, _dP = self._mean_driving_force(FRet_Comp, FPerm_Comp)
 
         # ===============================
         # Axial discretization loop
@@ -428,7 +428,7 @@ class MassBalanceWithoutPressureDropHFM:
         for k in range(1, NCells + 1):
             km = k - 1
 
-            if self.segunda_ordem:
+            if self.second_order:
                 FMemb = q_volume(self.Permeance, km) * AREA[km] * (_dR[km] - _dP[km])
             else:
                 ZRet_k = FRet_Comp[k] * invSumFRet_Comp[k]
@@ -460,7 +460,7 @@ class MassBalanceWithoutPressureDropHFM:
         nvar = (NCells + 1) * width
         neq = nc + nc + NCells * (2 * nc)
 
-        if self.segunda_ordem:
+        if self.second_order:
             # each equation of volume k depends on the flows at nodes k-1 and k, in both streams
             M = lil_matrix((neq, nvar), dtype=int)
             for j in range(nc):
@@ -468,7 +468,7 @@ class MassBalanceWithoutPressureDropHFM:
                 M[nc + j, NCells * width + nc + j] = 1
             row = 2 * nc
             for k in range(1, NCells + 1):
-                for _lado in range(2):
+                for _side in range(2):
                     for _ in range(nc):
                         M[row, (k - 1) * width:(k + 1) * width] = 1
                         row += 1
@@ -510,11 +510,11 @@ class MassBalanceWithoutPressureDropHFM:
             
         return Spa_Mat.tocsr()
 
-    def _jacobian_segunda_ordem(self, x):
+    def _jacobian_second_order(self, x):
         """Analytic Jacobian of the second-order residual. dJ/dF of the two nodes of the volume: each node enters the mean
-        flow with weight 1/2, and d(m/sum m)/dm = (I - x 1^T)/sum m. Stiff volumes (with `corte_rigidez`) keep the upwind
+        flow with weight 1/2, and d(m/sum m)/dm = (I - x 1^T)/sum m. Stiff volumes (with `stiffness_cutoff`) keep the upwind
         Jacobian."""
-        from ..segunda_ordem import composicoes_medias, coeficientes_medios, volumes_rigidos
+        from ..second_order import mean_compositions, mean_coefficients, stiff_volumes
         NCells = self.geom.NCells
         nc = self.nc
         AREA = self.geom.AREA_SEG
@@ -525,17 +525,17 @@ class MassBalanceWithoutPressureDropHFM:
         # with y_tip the last volume's permeate is (y[N-1] + y_tip(F_R[N]))/2: half the derivative of y[N-1] and a block in
         # F_R[N] (SS3fa)
         yt = dyt = None
-        if self.ytip_ultimo:
-            from ..segunda_ordem import ytip_do_retentado, q_ponta
-            yt, dyt = ytip_do_retentado(FR[NCells], self.PRetCell[NCells], self.PPermCell[NCells],
-                                        q_ponta(self.Permeance),
-                                        derivada=True)
-        nodal = bool(getattr(self, "meio_volume", False)) and yt is not None
-        xR, yP, sR, sP = composicoes_medias(FR, FP, yt, nos=nodal)
-        cR, cP = coeficientes_medios(self.PRetCell, self.PPermCell, nc=nc, modo_P=self.media_P)
+        if self.ytip_last:
+            from ..second_order import ytip_from_retentate, q_tip
+            yt, dyt = ytip_from_retentate(FR[NCells], self.PRetCell[NCells], self.PPermCell[NCells],
+                                        q_tip(self.Permeance),
+                                        derivative=True)
+        nodal = bool(getattr(self, "half_volume", False)) and yt is not None
+        xR, yP, sR, sP = mean_compositions(FR, FP, yt, nodal=nodal)
+        cR, cP = mean_coefficients(self.PRetCell, self.PPermCell, nc=nc, mode_P=self.mean_P_rule)
         sN = float(np.maximum(FP[NCells - 1], 0.0).sum())
         ytip_N = yt is not None and sN > 1e-300
-        rig = volumes_rigidos(self.Permeance, AREA, cR, cP, sR, sP, self.corte_rigidez)
+        stiff = stiff_volumes(self.Permeance, AREA, cR, cP, sR, sP, self.stiffness_cutoff)
         sc = self.scale_comp
         neq = nc + nc + NCells * (2 * nc)
         nvar = (NCells + 1) * width
@@ -550,7 +550,7 @@ class MassBalanceWithoutPressureDropHFM:
             b_k = k * width
             b_km = km * width
             QA = q_volume(self.Permeance, km) * AREA[km]
-            if rig is not None and rig[km]:
+            if stiff is not None and stiff[km]:
                 sRk = max(FR[k].sum(), 1e-12)
                 zR = FR[k] / sRk
                 sPk = max(FP[km].sum(), 1e-12)
@@ -559,7 +559,7 @@ class MassBalanceWithoutPressureDropHFM:
                 dP_km = -(QA[:, None] * self.PPermCell[km]) * (I_nc - zP[:, None]) / sPk
                 dRk, dRkm, dPk, dPkm = dR_k, 0.0 * I_nc, 0.0 * I_nc, dP_km
             elif nodal:
-                # 'meio_volume' (SS3fj): yP = (y[km] + y[k])/2, y[j] = F_P[j]/sum F_P[j], y[N] = y_tip(F_R[N])
+                # 'half_volume' (SS3fj): yP = (y[km] + y[k])/2, y[j] = F_P[j]/sum F_P[j], y[N] = y_tip(F_R[N])
                 gR = (QA * cR[km])[:, None] * (I_nc - xR[km][:, None]) / max(sR[km], 1e-12)
                 dRk = dRkm = 0.5 * gR
                 Pkm = np.maximum(FP[km], 0.0)
@@ -601,8 +601,8 @@ class MassBalanceWithoutPressureDropHFM:
 
     def jacobian(self, x):
         """Analytic Jacobian of `residuals` at x (sparse CSR), with the same row scaling."""
-        if self.segunda_ordem:
-            return self._jacobian_segunda_ordem(x)
+        if self.second_order:
+            return self._jacobian_second_order(x)
         NCells = self.geom.NCells
         nc = self.nc
         AREA = self.geom.AREA_SEG
@@ -613,7 +613,7 @@ class MassBalanceWithoutPressureDropHFM:
         FRet_Comp = X[:, :nc]
         FPerm_Comp = X[:, nc:2*nc]
 
-        # CAMBIO 2 y 3: Usar escala constante y las presiones del objeto
+        # CAMBIO 2 y 3: Usar scale constante y las presiones del objeto
         scale_comp = self.scale_comp
         PRetCell = self.PRetCell
         PPermCell = self.PPermCell
@@ -785,8 +785,8 @@ class MassBalanceWithoutPressureDropHFM:
             _deadline_check()   # per-candidate wall-clock budget
             if not (np.all(np.isfinite(FR)) and np.all(np.isfinite(FP))):
                 break  # diverged -> caller falls back to least squares
-            if self.segunda_ordem:
-                _dR, _dP = self._forca_media(FR, FP)
+            if self.second_order:
+                _dR, _dP = self._mean_driving_force(FR, FP)
                 FMemb = q_volumes(self.Permeance) * AREA[:, None] * (_dR - _dP)
             else:
                 sumR = np.maximum(FR.sum(axis=1), eps)
@@ -847,7 +847,7 @@ class MassBalanceWithoutPressureDropHFM:
     def solve_marching_fast(self, x0=None, tol=None, it_phase1=120, it_phase2=400,
                             res_accept=None):
         """Implicit forward march with partial pressures (phi = 1); the body is
-        `marcha_implicita`, shared with the fugacity model (see its docstring).
+        `implicit_march`, shared with the fugacity model (see its docstring).
 
         Tolerance on |G - u| of the Newton outer loop (SS3eo): a COMPOSITION residual
         (dimensionless), from `march_tol`, which the simulator derives straight
@@ -864,11 +864,11 @@ class MassBalanceWithoutPressureDropHFM:
             if tol is None:
                 tol = 1e-6
         _cR = _cP = None
-        if self.segunda_ordem:
-            if self.corte_rigidez is not None:
-                raise RuntimeError("marcha de segunda ordem sem volumes rigidos: use corte_rigidez = None")
-            _cR, _cP = self._coef_medios()
-        x, FR, FP, _xR, _xPc = marcha_implicita(
+        if self.second_order:
+            if self.stiffness_cutoff is not None:
+                raise RuntimeError("second-order march has no stiff volumes: use stiffness_cutoff = None")
+            _cR, _cP = self._mean_coefs()
+        x, FR, FP, _xR, _xPc = implicit_march(
             self, np.asarray(self.FFeed, dtype=float), self.Permeance,
             np.asarray(self.geom.AREA_SEG, dtype=float),
             np.asarray(self.PRetCell, dtype=float), np.asarray(self.PPermCell, dtype=float),

@@ -26,8 +26,8 @@ def fugacities(sim, components, PRetCell, PPermCell, T_guess, ZRet, ZPerm, NCell
     Contract with the simulator (28-Nov-2026, review of 24-Nov, item 12; list checked on the syntax tree):
     reads `sim.phi_refresh_every`, `sim._fug_call_count` and the stored phi (`sim._phi_ret`, `sim._phi_perm`); calls
     `sim._get_fugacities`. Writes `sim._fug_call_count` (the phi cadence), `sim._phi_ret` and `sim._phi_perm` (phi of
-    the last refresh, read again here and by `_configura_segunda_ordem`, `_ponta_fechada`, `_portao_final` and
-    `_sanear_phi`) and `sim._Z_ret_last`, `sim._Z_perm_last` (read by `update_pressures` and `perfis_hidraulicos`).
+    the last refresh, read again here and by `_configure_second_order`, `_sealed_tip`, `_final_gate` and
+    `_sanitize_phi`) and `sim._Z_ret_last`, `sim._Z_perm_last` (read by `update_pressures` and `hydraulic_profiles`).
     """
     K = int(getattr(sim, "phi_refresh_every", 1))
     cnt = getattr(sim, "_fug_call_count", 0)
@@ -41,7 +41,7 @@ def fugacities(sim, components, PRetCell, PPermCell, T_guess, ZRet, ZPerm, NCell
             components, PRetCell, PPermCell, T_guess, ZRet, ZPerm, NCells)
         phi_ret = fug_ret / np.maximum(ZR * PR, 1e-300)
         phi_perm = fug_perm / np.maximum(ZP * PP, 1e-300)
-        phi_ret, phi_perm, fug_ret, fug_perm = _sanear_phi(
+        phi_ret, phi_perm, fug_ret, fug_perm = _sanitize_phi(
             sim, phi_ret, phi_perm, ZR, PR, ZP, PP, fug_ret, fug_perm)
         sim._phi_ret = phi_ret
         sim._phi_perm = phi_perm
@@ -59,16 +59,16 @@ def fugacities(sim, components, PRetCell, PPermCell, T_guess, ZRet, ZPerm, NCell
 # to 1e3, is deliberately wide: anything outside it is a failure of the property library, not physics. On 17-Sep-2026
 # CoolProp returned phi = 3.19e+289 at a normal state of an S3 narrow-bore candidate, and the linear solve propagated it
 # faithfully (it is linear in FMemb). Only the bad entries are replaced, by the phi of the previous refresh when it has
-# the same shape, else by 1.0 (ideal gas); `sim._phi_saneado` counts them. SS3bk
+# the same shape, else by 1.0 (ideal gas); `sim._phi_sanitized` counts them. SS3bk
 _PHI_MIN = 1e-6
 _PHI_MAX = 1e3
 
 
-def _sanear_phi(sim, phi_ret, phi_perm, ZR, PR, ZP, PP, fug_ret, fug_perm):
+def _sanitize_phi(sim, phi_ret, phi_perm, ZR, PR, ZP, PP, fug_ret, fug_perm):
     """Replace phi outside [_PHI_MIN, _PHI_MAX] (or not finite) by the phi of the previous refresh, or 1.
 
     Contract with the simulator (28-Nov-2026, review of 24-Nov, item 12): reads `sim._phi_ret` and `sim._phi_perm`;
-    writes `sim._phi_saneado`, the cumulative number of replaced coefficients. Nothing reads that counter today.
+    writes `sim._phi_sanitized`, the cumulative number of replaced coefficients. Nothing reads that counter today.
     """
     mau_r = (~np.isfinite(phi_ret)) | (phi_ret < _PHI_MIN) | (phi_ret > _PHI_MAX)
     mau_p = (~np.isfinite(phi_perm)) | (phi_perm < _PHI_MIN) | (phi_perm > _PHI_MAX)
@@ -77,13 +77,13 @@ def _sanear_phi(sim, phi_ret, phi_perm, ZR, PR, ZP, PP, fug_ret, fug_perm):
         # Nothing to repair: return the ORIGINAL CoolProp fugacities, not phi*Z*P; the round trip f -> phi -> f would
         # add rounding and break the bit-for-bit neutrality of the guard.
         return phi_ret, phi_perm, fug_ret, fug_perm
-    ant_r = getattr(sim, "_phi_ret", None)
-    ant_p = getattr(sim, "_phi_perm", None)
-    rec_r = ant_r if (ant_r is not None and np.shape(ant_r) == np.shape(phi_ret)) else 1.0
-    rec_p = ant_p if (ant_p is not None and np.shape(ant_p) == np.shape(phi_perm)) else 1.0
+    prev_r = getattr(sim, "_phi_ret", None)
+    prev_p = getattr(sim, "_phi_perm", None)
+    rec_r = prev_r if (prev_r is not None and np.shape(prev_r) == np.shape(phi_ret)) else 1.0
+    rec_p = prev_p if (prev_p is not None and np.shape(prev_p) == np.shape(phi_perm)) else 1.0
     phi_ret = np.where(mau_r, rec_r, phi_ret)
     phi_perm = np.where(mau_p, rec_p, phi_perm)
-    sim._phi_saneado = getattr(sim, "_phi_saneado", 0) + n
+    sim._phi_sanitized = getattr(sim, "_phi_sanitized", 0) + n
     return phi_ret, phi_perm, phi_ret * ZR * PR, phi_perm * ZP * PP
 
 

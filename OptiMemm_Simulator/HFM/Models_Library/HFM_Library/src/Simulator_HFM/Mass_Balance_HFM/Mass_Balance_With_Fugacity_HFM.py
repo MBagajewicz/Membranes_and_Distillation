@@ -11,11 +11,11 @@
 
 import numpy as np
 from ..Simulation_Deadline import check as _deadline_check
-from ..segunda_ordem import q_volume, q_volumes
+from ..second_order import q_volume, q_volumes
 from scipy.sparse import lil_matrix
 
 # One implicit march since 04-Oct-2026 (code review C4), in the partial-pressure module.
-from .Mass_Balance_Without_Pressure_Drop_HFM import marcha_implicita
+from .Mass_Balance_Without_Pressure_Drop_HFM import implicit_march
 
 # 25-Nov-2026 (SS3dy; item 5 of the review of 24-Nov): the linear operator A and the cache of its LU factorization
 # (`_build_linear_operator`, `_LU_CACHE`) were removed. With the frozen flux, A reordered is bidiagonal and the
@@ -62,16 +62,16 @@ class MassBalanceWithFugacityHFM:
         self.prefer_marching = False
         self.eps = 1e-8
         self.scale_comp = np.maximum(self.FFeed, self.eps)
-        # Axial scheme (Second-Order branch, 26-Oct-2026; see segunda_ordem.py). In second order the simulator passes in
+        # Axial scheme (Second-Order branch, 26-Oct-2026; see second_order.py). In second order the simulator passes in
         # FugacityRetentate[k] and FugacityPermeate[k-1] the fugacities of the MEAN state of volume k, and the linear
-        # solve, the residuals and least squares stay as they are. The march needs the nodal phi (`phi_nos`), because
+        # solve, the residuals and least squares stay as they are. The march needs the nodal phi (`phi_nodes`), because
         # it solves the mean composition of the volume implicitly.
-        self.segunda_ordem = False
-        self.phi_nos = None
-        self.media_P = "integral"
-        self.corte_rigidez = None
-        self.ytip_ultimo = False   # COMPOSICAO_PONTA = 'ytip_ultimo', read by the march (SS3fa)
-        self.meio_volume = False   # COMPOSICAO_PONTA = 'meio_volume', read by the march (SS3fj)
+        self.second_order = False
+        self.phi_nodes = None
+        self.mean_P_rule = "integral"
+        self.stiffness_cutoff = None
+        self.ytip_last = False   # TIP_COMPOSITION = 'ytip_last', read by the march (SS3fa)
+        self.half_volume = False   # TIP_COMPOSITION = 'half_volume', read by the march (SS3fj)
 
     # residuals, build_jac_sparsity and jacobian: with frozen fugacity they write the linear system of solve_linear_fast
     # as a scaled residual with a constant Jacobian (scaled identities, no derivative of phi). The solver ladder never
@@ -355,7 +355,7 @@ class MassBalanceWithFugacityHFM:
     def solve_marching_fast(self, x0=None, tol=None, it_phase1=120, it_phase2=400,
                             res_accept=None):
         """Implicit forward march with the fugacity driving force (phi frozen,
-        weak coupling); the body is `marcha_implicita`, shared with the
+        weak coupling); the body is `implicit_march`, shared with the
         partial-pressure model (see its docstring).
 
         Raises RuntimeError if the active-zone residual is not met, or if the
@@ -367,8 +367,8 @@ class MassBalanceWithFugacityHFM:
         # SS3el); until then a fixed 1e-6, looser than the default tolerance of 1e-8. 1e-6 stays for standalone use.
         if res_accept is None:
             res_accept = getattr(self, "march_res_accept", 1e-6)
-        if self.segunda_ordem:
-            return self._solve_marching_segunda_ordem(tol, it_phase1, it_phase2, res_accept)
+        if self.second_order:
+            return self._solve_marching_second_order(tol, it_phase1, it_phase2, res_accept)
         phis = self._fugacity_coefficients()
         if phis is None:
             raise RuntimeError(
@@ -385,7 +385,7 @@ class MassBalanceWithFugacityHFM:
 
         PR = np.asarray(self.PRetCell, dtype=float)
         PP = np.asarray(self.PPermCell, dtype=float)
-        x, FR, FP, xR, xPc = marcha_implicita(
+        x, FR, FP, xR, xPc = implicit_march(
             self, np.asarray(self.FFeed, dtype=float), self.Permeance,
             np.asarray(self.geom.AREA_SEG, dtype=float), PR, PP,
             self.geom.NCells, self.nc, tol, it_phase1, it_phase2, res_accept,
@@ -395,22 +395,22 @@ class MassBalanceWithFugacityHFM:
         self.last_FugacityPerm = phiP * PP[:, None] * xPc
         return x, FR, FP
 
-    def _solve_marching_segunda_ordem(self, tol, it_phase1, it_phase2, res_accept):
-        """Marcha de segunda ordem (ponto medio por volume, phi congelado por no). Ver `marcha_implicita`."""
-        from ..segunda_ordem import coeficientes_medios
-        if self.phi_nos is None or self.PRetCell is None or self.PPermCell is None:
-            raise RuntimeError("marcha de segunda ordem precisa de phi_nos, PRetCell e PPermCell")
-        if self.corte_rigidez is not None:
-            raise RuntimeError("marcha de segunda ordem sem volumes rigidos: use corte_rigidez = None")
+    def _solve_marching_second_order(self, tol, it_phase1, it_phase2, res_accept):
+        """Second-order march (midpoint of each volume, phi frozen at each node). See `implicit_march`."""
+        from ..second_order import mean_coefficients
+        if self.phi_nodes is None or self.PRetCell is None or self.PPermCell is None:
+            raise RuntimeError("second-order march needs phi_nodes, PRetCell and PPermCell")
+        if self.stiffness_cutoff is not None:
+            raise RuntimeError("second-order march has no stiff volumes: use stiffness_cutoff = None")
         if tol is None:
             tol = getattr(self, "march_tol", None)
             if tol is None:
                 tol = 1e-6
-        phiR, phiP = (np.asarray(a, dtype=float) for a in self.phi_nos)
+        phiR, phiP = (np.asarray(a, dtype=float) for a in self.phi_nodes)
         PR = np.asarray(self.PRetCell, dtype=float)
         PP = np.asarray(self.PPermCell, dtype=float)
-        cR, cP = coeficientes_medios(PR, PP, phiR, phiP, modo_P=self.media_P)
-        x, FR, FP, xR, xPc = marcha_implicita(
+        cR, cP = mean_coefficients(PR, PP, phiR, phiP, mode_P=self.mean_P_rule)
+        x, FR, FP, xR, xPc = implicit_march(
             self, np.asarray(self.FFeed, dtype=float), self.Permeance,
             np.asarray(self.geom.AREA_SEG, dtype=float), PR, PP,
             self.geom.NCells, self.nc, tol, it_phase1, it_phase2, res_accept, cR=cR, cP=cP)

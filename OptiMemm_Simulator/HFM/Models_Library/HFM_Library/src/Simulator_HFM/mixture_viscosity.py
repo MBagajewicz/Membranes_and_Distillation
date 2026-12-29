@@ -1,4 +1,4 @@
-#region Title: viscosidade_mistura
+#region Title: mixture_viscosity
 # Nature: Gas-mixture viscosity, dilute + residual
 # Methodology: Chapman-Enskog (first approximation) with the interactions of Bzowski et al. (1990) + one-fluid
 #              corresponding states with methane as reference
@@ -12,7 +12,7 @@
 
 WHY THIS EXISTS
 
-The transport table (`transporte.py`) used to be built against the CoolProp mixture viscosity. That is not a mixing
+The transport table (`transport_properties.py`) used to be built against the CoolProp mixture viscosity. That is not a mixing
 model: it is
 
     eta_mix = exp( sum_i x_i ln eta_i(rho_mix, T) )
@@ -62,7 +62,7 @@ one-fluid van der Waals rules:
     f_x h_x = sum x_i x_j f_ij h_ij,   f_ij = (f_i f_j)^(1/2)
     eta_r = F * eta_r,0(rho h_x, T/f_x),   F = (M_x/M_0)^(1/2) f_x^(1/2) h_x^(-2/3)
 
-with M_x by the Ely and Hanley mass rule (the form used here: see `_massa_ely_hanley`; TO BE CHECKED IN THE SOURCE
+with M_x by the Ely and Hanley mass rule (the form used here: see `_ely_hanley_mass`; TO BE CHECKED IN THE SOURCE
 before citing it in the article). Measured against the pure reference correlations at the scenario conditions: exact
 for methane, which dominates the mixtures; -0.3 to +1.2% of the total for CO2 up to 40 bar; +0.4 to +1.2% for N2 up to
 100 bar; -1.5 to -4.7% for ethane. The density comes from the caller (the table uses the HEOS one of the mixture, which
@@ -81,7 +81,7 @@ import numpy as np
 # Bzowski, Kestin, Mason & Uribe (1990), Table A3: effective spherical sigma_ij (nm) and eps_ij/k (K).
 # Only the pairs among the four project gases that the table covers.
 # --------------------------------------------------------------------------------------------------------------
-_NOME_BZ = {'Nitrogen': 'N2', 'CarbonDioxide': 'CO2', 'Methane': 'CH4', 'Ethane': 'C2H6'}
+_BZ_NAME = {'Nitrogen': 'N2', 'CarbonDioxide': 'CO2', 'Methane': 'CH4', 'Ethane': 'C2H6'}
 _SIGMA = {('N2', 'N2'): 0.3652, ('CO2', 'CO2'): 0.3769, ('CH4', 'CH4'): 0.3721, ('C2H6', 'C2H6'): 0.4371,
           ('N2', 'CO2'): 0.3711, ('N2', 'CH4'): 0.3687, ('N2', 'C2H6'): 0.4032,
           ('CO2', 'CH4'): 0.3745, ('CO2', 'C2H6'): 0.4074, ('CH4', 'C2H6'): 0.4057}
@@ -89,35 +89,35 @@ _EPS = {('N2', 'N2'): 98.4, ('CO2', 'CO2'): 245.3, ('CH4', 'CH4'): 161.4, ('C2H6
         ('N2', 'CO2'): 155.0, ('N2', 'CH4'): 125.0, ('N2', 'C2H6'): 146.8,
         ('CO2', 'CH4'): 198.5, ('CO2', 'C2H6'): 238.9, ('CH4', 'C2H6'): 192.5}
 
-# Aliases used in the scenarios -> CoolProp names (the same as transporte.APELIDOS)
-_APELIDOS = {'CO2': 'CarbonDioxide', 'CH4': 'Methane', 'N2': 'Nitrogen',
+# Aliases used in the scenarios -> CoolProp names (the same as transport_properties.ALIASES)
+_ALIASES = {'CO2': 'CarbonDioxide', 'CH4': 'Methane', 'N2': 'Nitrogen',
              'H2S': 'HydrogenSulfide', 'C2H6': 'Ethane', 'C3H8': 'Propane'}
 
-_REFERENCIA = 'Methane'
+_REFERENCE = 'Methane'
 
 
-def canonico(nome: str) -> str:
+def canonical(name: str) -> str:
     """CoolProp name of a component alias."""
-    return _APELIDOS.get(nome, nome)
+    return _ALIASES.get(name, name)
 
 
-def _par(a, b, tab):
+def _par(a, b, table):
     """Value of the pair (a, b) in a table keyed by unordered pairs, or None."""
-    v = tab.get((a, b))
-    return tab.get((b, a)) if v is None else v
+    v = table.get((a, b))
+    return table.get((b, a)) if v is None else v
 
 
 # --------------------------------------------------------------------------------------------------------------
 # Collision functionals
 # --------------------------------------------------------------------------------------------------------------
 def omega22_bzowski(Ts):
-    """Bzowski et al. (1990), Eq. (B1a), gases moleculares, 1 <= T* <= 10."""
+    """Bzowski et al. (1990), Eq. (B1a), molecular gases, 1 <= T* <= 10."""
     lt = np.log(Ts)
     return np.exp(0.46641 - 0.56991 * lt + 0.19591 * lt ** 2 - 0.03879 * lt ** 3 + 0.00259 * lt ** 4)
 
 
 def omega11_bzowski(Ts):
-    """Bzowski et al. (1990), Eq. (B2a), gases moleculares, 1 <= T* <= 10."""
+    """Bzowski et al. (1990), Eq. (B2a), molecular gases, 1 <= T* <= 10."""
     lt = np.log(Ts)
     return np.exp(0.295402 - 0.510069 * lt + 0.189395 * lt ** 2 - 0.045427 * lt ** 3 + 0.0037928 * lt ** 4)
 
@@ -134,60 +134,60 @@ def omega11_lj(Ts):
 
 
 def _eta_ce(M_red2, T, sigma_nm, omega22):
-    """Viscosidade de Chapman-Enskog, 1a aproximacao [Pa.s]: 26,693 sqrt(M T)/(sigma^2 Omega) micropoise,
-    sigma em angstrom. Para a interacao, M -> 2 Mi Mj/(Mi + Mj)."""
+    """Chapman-Enskog viscosity, first approximation [Pa.s]: 26,693 sqrt(M T)/(sigma^2 Omega) micropoise,
+    sigma in angstrom. For the interaction, M -> 2 Mi Mj/(Mi + Mj)."""
     return 26.693e-7 * np.sqrt(M_red2 * T) / ((10.0 * sigma_nm) ** 2 * omega22)
 
 
 # --------------------------------------------------------------------------------------------------------------
 # Pure-component properties, cached
 # --------------------------------------------------------------------------------------------------------------
-_ESTADOS: Dict[str, object] = {}
-_DILUIDA: Dict[Tuple[str, float], float] = {}
+_STATES: Dict[str, object] = {}
+_DILUTE: Dict[Tuple[str, float], float] = {}
 _LJ: Dict[str, Tuple[float, float]] = {}
 _CRIT: Dict[str, Tuple[float, float, float]] = {}
 
 
-def _estado(nome):
+def _state(name):
     """Cached CoolProp state of a pure component."""
     import CoolProp.CoolProp as CP
-    n = canonico(nome)
-    if n not in _ESTADOS:
-        _ESTADOS[n] = CP.AbstractState('HEOS', n)
-    return _ESTADOS[n]
+    n = canonical(name)
+    if n not in _STATES:
+        _STATES[n] = CP.AbstractState('HEOS', n)
+    return _STATES[n]
 
 
-def viscosidade_diluida_pura(nome: str, T: float) -> float:
+def pure_dilute_viscosity(name: str, T: float) -> float:
     """Dilute term of the pure component's reference correlation in CoolProp [Pa.s]."""
     import CoolProp
-    chave = (canonico(nome), round(float(T), 9))
-    v = _DILUIDA.get(chave)
+    key = (canonical(name), round(float(T), 9))
+    v = _DILUTE.get(key)
     if v is None:
-        s = _estado(nome)
+        s = _state(name)
         s.update(CoolProp.DmolarT_INPUTS, 1e-3, float(T))
         v = float(s.viscosity_contributions()['dilute'])
-        _DILUIDA[chave] = v
+        _DILUTE[key] = v
     return v
 
 
-def critico(nome: str) -> Tuple[float, float, float]:
-    """(Tc [K], rhoc [mol/m3], M [kg/mol]) do CoolProp."""
+def critical(name: str) -> Tuple[float, float, float]:
+    """(Tc [K], rhoc [mol/m3], M [kg/mol]) from CoolProp."""
     import CoolProp.CoolProp as CP
-    n = canonico(nome)
+    n = canonical(name)
     if n not in _CRIT:
         _CRIT[n] = (CP.PropsSI('Tcrit', n), CP.PropsSI('rhomolar_critical', n), CP.PropsSI('M', n))
     return _CRIT[n]
 
 
-def lennard_jones(nome: str) -> Tuple[float, float]:
+def lennard_jones(name: str) -> Tuple[float, float]:
     """Lennard-Jones sigma (nm) and eps/k (K) FITTED to the CoolProp dilute viscosity of the pure component, 230 to
     340 K, with the Omega(2,2)* of Neufeld et al. Only for the pairs that Table A3 of Bzowski does not cover."""
-    n = canonico(nome)
+    n = canonical(name)
     if n not in _LJ:
         from scipy.optimize import least_squares
         Ts = np.linspace(230.0, 340.0, 12)
-        ref = np.array([viscosidade_diluida_pura(n, T) for T in Ts])
-        M = critico(n)[2] * 1e3
+        ref = np.array([pure_dilute_viscosity(n, T) for T in Ts])
+        M = critical(n)[2] * 1e3
 
         def res(p):
             """Residual of the Lennard-Jones fit at parameters p."""
@@ -199,24 +199,24 @@ def lennard_jones(nome: str) -> Tuple[float, float]:
 
 
 # --------------------------------------------------------------------------------------------------------------
-# Gas diluido
+# Dilute gas
 # --------------------------------------------------------------------------------------------------------------
-def _interacoes(nomes: Sequence[str], T: float):
+def _interactions(var_names: Sequence[str], T: float):
     """eta_ij and A*_ij of every pair at temperature T (Bzowski table or fitted Lennard-Jones)."""
-    n = len(nomes)
-    M = np.array([critico(c)[2] * 1e3 for c in nomes])          # g/mol
+    n = len(var_names)
+    M = np.array([critical(c)[2] * 1e3 for c in var_names])          # g/mol
     E = np.zeros((n, n))
     A = np.ones((n, n))
     for i in range(n):
         for j in range(i + 1, n):
-            a, b = _NOME_BZ.get(canonico(nomes[i])), _NOME_BZ.get(canonico(nomes[j]))
+            a, b = _BZ_NAME.get(canonical(var_names[i])), _BZ_NAME.get(canonical(var_names[j]))
             if a and b:
                 s, e = _par(a, b, _SIGMA), _par(a, b, _EPS)
                 Ts = T / e
                 o22, o11 = omega22_bzowski(Ts), omega11_bzowski(Ts)
             else:
-                si, ei = lennard_jones(nomes[i])
-                sj, ej = lennard_jones(nomes[j])
+                si, ei = lennard_jones(var_names[i])
+                sj, ej = lennard_jones(var_names[j])
                 s, e = 0.5 * (si + sj), np.sqrt(ei * ej)
                 Ts = T / e
                 o22, o11 = omega22_lj(Ts), omega11_lj(Ts)
@@ -225,19 +225,19 @@ def _interacoes(nomes: Sequence[str], T: float):
     return M, E, A
 
 
-def viscosidade_diluida(nomes: Sequence[str], x, T: float) -> float:
+def dilute_viscosity(var_names: Sequence[str], x, T: float) -> float:
     """Chapman-Enskog for the mixture, first approximation [Pa.s]. Components with x = 0 are left out (the matrix
     would be singular, and they do not contribute)."""
     x = np.asarray(x, dtype=float)
-    vivos = x > 0
-    if not np.any(vivos):
-        raise ValueError("composicao nula")
-    nomes = [c for c, v in zip(nomes, vivos) if v]
-    x = x[vivos] / x[vivos].sum()
-    eta = np.array([viscosidade_diluida_pura(c, T) for c in nomes])
-    if len(nomes) == 1:
+    alive = x > 0
+    if not np.any(alive):
+        raise ValueError("zero composition")
+    var_names = [c for c, v in zip(var_names, alive) if v]
+    x = x[alive] / x[alive].sum()
+    eta = np.array([pure_dilute_viscosity(c, T) for c in var_names])
+    if len(var_names) == 1:
         return float(eta[0])
-    M, E, A = _interacoes(nomes, float(T))
+    M, E, A = _interactions(var_names, float(T))
     n = len(x)
     H = np.zeros((n, n))
     for i in range(n):
@@ -254,36 +254,36 @@ def viscosidade_diluida(nomes: Sequence[str], x, T: float) -> float:
 # --------------------------------------------------------------------------------------------------------------
 # Parte residual
 # --------------------------------------------------------------------------------------------------------------
-def _massa_ely_hanley(x, M, fij, hij, fx, hx):
+def _ely_hanley_mass(x, M, fij, hij, fx, hx):
     """M_x = [sum x_i x_j M_ij^(1/2) f_ij^(1/2) h_ij^(4/3)]^2 / (f_x h_x^(8/3)), M_ij = 2 M_i M_j/(M_i+M_j).
     Reduces to M_i for a pure component. TO BE CHECKED IN THE SOURCE (Ely & Hanley 1981) before citing in the article."""
     Mij = 2 * M[:, None] * M[None, :] / (M[:, None] + M[None, :])
     return (x @ (np.sqrt(Mij * fij) * hij ** (4.0 / 3.0)) @ x) ** 2 / (fx * hx ** (8.0 / 3.0))
 
 
-def viscosidade_residual(nomes: Sequence[str], x, T: float, rho: float) -> float:
+def residual_viscosity(var_names: Sequence[str], x, T: float, rho: float) -> float:
     """eta - eta_dilute, by one-fluid corresponding states with methane as reference [Pa.s]."""
     import CoolProp
     x = np.asarray(x, dtype=float)
     x = x / x.sum()
-    Tc0, rc0, M0 = critico(_REFERENCIA)
-    f = np.array([critico(c)[0] / Tc0 for c in nomes])
-    h = np.array([rc0 / critico(c)[1] for c in nomes])
-    M = np.array([critico(c)[2] for c in nomes])
+    Tc0, rc0, M0 = critical(_REFERENCE)
+    f = np.array([critical(c)[0] / Tc0 for c in var_names])
+    h = np.array([rc0 / critical(c)[1] for c in var_names])
+    M = np.array([critical(c)[2] for c in var_names])
     hij = (h[:, None] ** (1.0 / 3.0) + h[None, :] ** (1.0 / 3.0)) ** 3 / 8.0
     fij = np.sqrt(f[:, None] * f[None, :])
     hx = float(x @ hij @ x)
     fx = float(x @ (fij * hij) @ x) / hx
-    Mx = _massa_ely_hanley(x, M, fij, hij, fx, hx)
+    Mx = _ely_hanley_mass(x, M, fij, hij, fx, hx)
     F = np.sqrt(Mx / M0) * np.sqrt(fx) * hx ** (-2.0 / 3.0)
-    s = _estado(_REFERENCIA)
+    s = _state(_REFERENCE)
     s.update(CoolProp.DmolarT_INPUTS, float(rho) * hx, float(T) / fx)
     return float(F * (s.viscosity() - s.viscosity_contributions()['dilute']))
 
 
-def viscosidade(nomes: Sequence[str], x, T: float, rho: float) -> Tuple[float, float, float]:
+def mix_viscosity(var_names: Sequence[str], x, T: float, rho: float) -> Tuple[float, float, float]:
     """(eta, eta_dilute, eta_residual) [Pa.s] for composition x, temperature T [K] and molar density of the mixture
     rho [mol/m3]."""
-    d = viscosidade_diluida(nomes, x, T)
-    r = viscosidade_residual(nomes, x, T, rho)
+    d = dilute_viscosity(var_names, x, T)
+    r = residual_viscosity(var_names, x, T, rho)
     return d + r, d, r

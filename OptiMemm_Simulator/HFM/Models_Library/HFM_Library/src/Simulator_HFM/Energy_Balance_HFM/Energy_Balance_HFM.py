@@ -5,11 +5,11 @@
 # VERSION        DATE            AUTHOR                    DESCRIPTION OF CHANGES MADE
 #  0.0       13-May-2025    Diego Gabriel Oliva            Commented
 #  0.1       08-Jun-2026    Qwen3.7 and Diego Oliva        Added dynamic energy scaling and robust Jacobian
-#  0.2       04-Oct-2026    João Tupinambá                 area_da_celula_por_no: the UA of cell k uses the area of
+#  0.2       04-Oct-2026    João Tupinambá                 cell_area_per_node: the UA of cell k uses the area of
 #                                                          that cell, AREA_SEG[k-1] (code review B6)
 #  0.3       03-Nov-2026    João Tupinambá                 Second order: closed-end permeate temperature by the exact
 #                                                          tip energy balance, J [h_P - h_M] = U (T_R - T_P) at node N
-#                                                          (`ponta`); without it, the linear extrapolation. SS3dj
+#                                                          (`tip`); without it, the linear extrapolation. SS3dj
 ##################################################################################################################
 #endregion
 
@@ -17,7 +17,7 @@ import numpy as np
 from scipy.sparse import lil_matrix
 
 
-def area_da_celula_por_no(AREA_SEG):
+def cell_area_per_node(AREA_SEG):
     """Membrane area of each cell [m2], indexed by the retentate outlet node (length NCells+1).
 
     Cell k joins node k-1 to node k and has area AREA_SEG[k-1], the same as the mass balance. Node 0 closes no cell
@@ -47,24 +47,24 @@ class EnergyBalanceHFM:
         FMemb,
         ZMemb,
         geom,
-        esquema="upwind",
-        ponta=None,
+        scheme="upwind",
+        tip=None,
         FMembNeg=None,
-        thermo_contra=None
+        thermo_counter=None
     ):
         """FRet, FPer (NCells+1,) [mol/s]; PRet, PPerm [Pa]; ZRet, ZPerm (NCells+1, nc); thermo_*: CoolProp property objects
         reused by the simulator; T_ret_in [K]; UA (per node) or None to compute U with UCalculation; FMemb, ZMemb: membrane
-        flux and its composition; esquema: 'upwind' or 'segunda_ordem'; ponta: sealed-end data or None."""
-        self.esquema = esquema
+        flux and its composition; scheme: 'upwind' or 'second_order'; tip: sealed-end data or None."""
+        self.scheme = scheme
         # Second order, sealed end (03-Nov-2026, SS3dj). None: T_P[N] by linear extrapolation (closure of 26-Oct).
         # Otherwise a dict with 'J', the total flux per area at the tip [mol/(m2 s)], and 'thermo', a one-state property
         # object at P_R[N] with the tip flux composition, for h_M(T_R[N], P_R[N], y_tip). Row 2N+1 becomes the exact tip
         # balance, J [h_P(T_P[N]) - h_M(T_R[N])] = U_tip (T_R[N] - T_P[N]), with h_P at node N (the simulator puts the
         # tip composition in ZPerm[N]) and U_tip with both sides at node N.
-        self.ponta = ponta
-        self._ponta_U_cpM = None
-        # Last temperature at which each property object was evaluated (25-Nov-2026, SS3dy): see atualiza_estado.
-        self._T_estado = {}
+        self.tip = tip
+        self._tip_U_cpM = None
+        # Last temperature at which each property object was evaluated (25-Nov-2026, SS3dy): see update_mixture_state.
+        self._T_state = {}
         self.FRet = np.asarray(FRet, dtype=float)
         self.FPerm = np.clip(np.asarray(FPer, dtype=float), 0, None)
         self.PRet = np.asarray(PRet)
@@ -86,12 +86,12 @@ class EnergyBalanceHFM:
         self.ZMemb = np.asarray(ZMemb)
         # Counter-permeation (01-Dec-2026, SS3em). FMemb and ZMemb are the forward part of the flux (retentate to
         # permeate), F+ = sum_i max(M_i, 0), with its composition Z+, evaluated at the retentate state. FMembNeg is the
-        # backward part, F- = sum_i max(-M_i, 0) per node [mol/s], and thermo_contra the property object of its
+        # backward part, F- = sum_i max(-M_i, 0) per node [mol/s], and thermo_counter the property object of its
         # composition Z- at the permeate state of the same volume (upwind: permeate node k-1; second order: mean
         # permeate state), because the gas that crosses backwards leaves the permeate. Each part carries the enthalpy
         # of the side it leaves. None (no counter-permeation in the pass) keeps the former equations bit for bit.
         self.FMembNeg = None if FMembNeg is None else np.asarray(FMembNeg, dtype=float)
-        self.thermo_contra = thermo_contra
+        self.thermo_counter = thermo_counter
         self.geom = geom
         
         # ==========================================================
@@ -108,7 +108,7 @@ class EnergyBalanceHFM:
     # ------------------------------------------------------------------------------------------------------------
     # Second order (proposal of 23-Oct-2026): mean state of each volume
     # ------------------------------------------------------------------------------------------------------------
-    def atualiza_estado(self, obj, T):
+    def update_mixture_state(self, obj, T):
         """Set the property object to temperature T [K] and update it, unless it is already exactly there
         (25-Nov-2026, SS3dy; item 2 of the review of 24-Nov, tools/revisao_codigo_24nov/).
 
@@ -118,49 +118,49 @@ class EnergyBalanceHFM:
         no number (golden master bit for bit). The memory belongs to this balance object: a new balance starts without
         it, because the simulator changes P and composition between balances."""
         T = np.atleast_1d(np.asarray(T, dtype=float))
-        ult = self._T_estado.get(id(obj))
+        ult = self._T_state.get(id(obj))
         if ult is not None and ult[0] is obj and np.array_equal(ult[1], T):
             return
         obj.T[:] = T
         obj.update_all()
-        self._T_estado[id(obj)] = (obj, T.copy())
+        self._T_state[id(obj)] = (obj, T.copy())
 
-    def _contra(self, T_per, campo):
-        """Property `campo` ('hmolar' or 'cpmolar') of the backward flux at each node (position k = volume k; 0 at
+    def _counter(self, T_per, field):
+        """Property `field` ('hmolar' or 'cpmolar') of the backward flux at each node (position k = volume k; 0 at
         node 0), at the permeate temperature of the volume: T_P[k-1] in upwind (the permeate node the volume's driving
         force and conduction use), (T_P[k-1] + T_P[k])/2 in second order."""
         T_per = np.asarray(T_per, dtype=float)
-        if self.esquema == "segunda_ordem":
+        if self.scheme == "second_order":
             Tc = np.concatenate([T_per[:1], 0.5 * (T_per[:-1] + T_per[1:])])
         else:
             Tc = np.concatenate([T_per[:1], T_per[:-1]])
-        self.atualiza_estado(self.thermo_contra, Tc)
-        p = self.thermo_contra.props
-        if campo == "cpmolar":
+        self.update_mixture_state(self.thermo_counter, Tc)
+        p = self.thermo_counter.props
+        if field == "cpmolar":
             return np.array([0.0 if k == 0 else p[k]["bulk"].get("cpmolar", 30.0) for k in range(self.NCells + 1)])
-        return np.array([0.0 if k == 0 else p[k]["bulk"][campo] for k in range(self.NCells + 1)])
+        return np.array([0.0 if k == 0 else p[k]["bulk"][field] for k in range(self.NCells + 1)])
 
-    def _soma_contra_residuo(self, Res, T_per):
+    def _counter_sum_residual(self, Res, T_per):
         """Adds the backward flux to the energy rows: + F-[k] h-[k] in the retentate row k (the retentate gains it),
         - F-[k] h-[k] in the permeate row N + k (the permeate loses it)."""
         N = self.NCells
         S = self.scale_energy
-        hN = self._contra(T_per, "hmolar")
+        hN = self._counter(T_per, "hmolar")
         q = self.FMembNeg * hN
         Res[1:N+1] += q[1:] / S
         Res[N+1:2*N+1] -= q[1:] / S
 
-    def _soma_contra_jacobiano(self, J, T_per):
+    def _counter_sum_jacobian(self, J, T_per):
         """Derivative of the backward-flux terms with respect to the permeate temperatures (dh-/dT = c_p-, the same
         approximation as the rest of the Jacobian). The columns are already in the sparsity pattern: upwind uses
         T_P[k-1], second order half of T_P[k-1] and half of T_P[k]."""
         N = self.NCells
         S = self.scale_energy
-        b = self.FMembNeg * self._contra(T_per, "cpmolar") / S
+        b = self.FMembNeg * self._counter(T_per, "cpmolar") / S
         for k in range(1, N + 1):
             if b[k] == 0.0:
                 continue
-            if self.esquema == "segunda_ordem":
+            if self.scheme == "second_order":
                 for c, w in (((N+1) + k-1, 0.5), ((N+1) + k, 0.5)):
                     J[k, c] += w * b[k]
                     J[N + k, c] -= w * b[k]
@@ -168,18 +168,18 @@ class EnergyBalanceHFM:
                 J[k, (N+1) + k-1] += b[k]
                 J[N + k, (N+1) + k-1] -= b[k]
 
-    def _UA_medio(self):
+    def _UA_mean(self):
         """UA of each volume at the mean state [W/K]. The simulator's U for volume k uses the retentate at node k and the
         permeate at node k-1; averaging with the U of swapped ends (retentate at k-1, permeate at k) is symmetric and
         removes the O(h) error. Returns a per-node vector (position k = volume k; position 0 repeats volume 1, as in
-        area_da_celula_por_no)."""
+        cell_area_per_node)."""
         N = self.NCells
         ret = self.thermo_retentate.props; per = self.thermo_permeate.props
         ret_s = [ret[0]] + list(ret[:-1])          # ret_s[k] = ret[k-1]
         per_s = list(per[1:]) + [per[-1]]          # per_s[k-1] = per[k]
         FR_s = np.concatenate([self.FRet[:1], self.FRet[:-1]])
         FP_s = np.concatenate([self.FPerm[1:], self.FPerm[-1:]])
-        _area_node = area_da_celula_por_no(self.geom.AREA_SEG)
+        _area_node = cell_area_per_node(self.geom.AREA_SEG)
         U = np.zeros(N + 1)
         for k in range(1, N + 1):
             uA = self.UCalculation.calculate(k, ret, per, self.FPerm, self.FRet)
@@ -188,7 +188,7 @@ class EnergyBalanceHFM:
         U[0] = U[1]
         return _area_node * U
 
-    def _residual_segunda_ordem(self, X):
+    def _residual_second_order(self, X):
         """Second-order energy residual: enthalpies and UA at the mean state of each volume, sealed-end row."""
         N = self.NCells
         T_ret = X[0:N+1]
@@ -198,67 +198,67 @@ class EnergyBalanceHFM:
         Res[0] = (T_ret[0] - self.T_ret_in) / max(self.T_ret_in, 1.0)
         TRm = np.concatenate([T_ret[:1], 0.5 * (T_ret[:-1] + T_ret[1:])])
         TPm = np.concatenate([T_per[:1], 0.5 * (T_per[:-1] + T_per[1:])])
-        self.atualiza_estado(self.thermo_retentate, T_ret)
-        self.atualiza_estado(self.thermo_permeate, T_per)
-        self.atualiza_estado(self.thermo_membrane, TRm)   # enthalpy of the flux at the mean state (the mean pressure comes from the simulator)
+        self.update_mixture_state(self.thermo_retentate, T_ret)
+        self.update_mixture_state(self.thermo_permeate, T_per)
+        self.update_mixture_state(self.thermo_membrane, TRm)   # enthalpy of the flux at the mean state (the mean pressure comes from the simulator)
         hRet = np.array([self.thermo_retentate.props[k]["bulk"]["hmolar"] for k in range(N+1)])
         hPerm = np.array([self.thermo_permeate.props[k]["bulk"]["hmolar"] for k in range(N+1)])
         hMemb = np.array([0.0 if k == 0 else self.thermo_membrane.props[k]["bulk"]["hmolar"] for k in range(N + 1)])
         if self.eval_UA:
-            self.UA = self._UA_medio()
+            self.UA = self._UA_mean()
         for k in range(1, N + 1):
             conduction = self.UA[k] * (TRm[k] - TPm[k])
             Res[k] = (self.FRet[k-1] * hRet[k-1] - self.FRet[k] * hRet[k] - self.FMemb[k] * hMemb[k] - conduction) / S
             Res[N+k] = (self.FPerm[k] * hPerm[k] - self.FPerm[k-1] * hPerm[k-1] + self.FMemb[k] * hMemb[k] + conduction) / S
         if self.FMembNeg is not None:
-            self._soma_contra_residuo(Res, T_per)
+            self._counter_sum_residual(Res, T_per)
         # Sealed end: T_P[N] enters the last volume (through the mean and through U), so it needs an equation. With
-        # `ponta`, the exact tip balance (limit of the permeate energy integrated from z to L, without the 0/0 of the
+        # `tip`, the exact tip balance (limit of the permeate energy integrated from z to L, without the 0/0 of the
         # local balance); without it, the linear extrapolation of 26-Oct (smooth profile up to L, error O(h^2)).
-        if self.ponta is None:
+        if self.tip is None:
             Res[2*N+1] = (T_per[N] - 2.0 * T_per[N-1] + T_per[N-2]) / max(self.T_ret_in, 1.0)
         else:
-            Res[2*N+1] = self._residuo_ponta(T_ret[N], T_per[N], hPerm[N])
+            Res[2*N+1] = self._tip_residual(T_ret[N], T_per[N], hPerm[N])
         return Res
 
-    def _U_ponta(self):
+    def _U_tip(self):
         """U per area at the sealed end [W/(m2 K)], with retentate and permeate at node N. With U given (0 included), that
         value. Computed: the same `UCalculation.calculate`, which reads the retentate at node k and the permeate at node
-        k - 1, called with the permeate shifted by one node, like the swapped-ends U of `_UA_medio`; F_P[N] = 0 gives
+        k - 1, called with the permeate shifted by one node, like the swapped-ends U of `_UA_mean`; F_P[N] = 0 gives
         the laminar bore limit (Nu = 3.66)."""
         N = self.NCells
         if not self.eval_UA:
-            return float(self.UA[N] / area_da_celula_por_no(self.geom.AREA_SEG)[N])
+            return float(self.UA[N] / cell_area_per_node(self.geom.AREA_SEG)[N])
         ret = self.thermo_retentate.props
         per = self.thermo_permeate.props
         per_s = list(per[1:]) + [per[-1]]          # per_s[k-1] = per[k]
         FP_s = np.concatenate([self.FPerm[1:], self.FPerm[-1:]])
         return float(self.UCalculation.calculate(N, ret, per_s, FP_s, self.FRet))
 
-    def _residuo_ponta(self, TR, TP, hP):
+    def _tip_residual(self, TR, TP, hP):
         """(J [h_P - h_M] - U (T_R - T_P)) / ((J c + U) T_in), c = 30 J/(mol K). The divisor only scales the row to
         ~ (T_P - T_eq)/T_in, like the other temperature rows; the zero of the equation does not depend on it. With U = 0
         the row is the isenthalpic expansion h_P = h_M, for any J > 0."""
-        p = self.ponta
+        p = self.tip
         th = p["thermo"]
-        self.atualiza_estado(th, TR)
+        self.update_mixture_state(th, TR)
         hM = th.props[0]["bulk"]["hmolar"]
-        U = self._U_ponta()
-        self._ponta_U_cpM = (U, th.props[0]["bulk"].get("cpmolar", 30.0))
+        U = self._U_tip()
+        self._tip_U_cpM = (U, th.props[0]["bulk"].get("cpmolar", 30.0))
         Jt = float(p["J"])
         return (Jt * (hP - hM) - U * (TR - TP)) / ((Jt * 30.0 + U) * max(self.T_ret_in, 1.0))
 
-    def _jacobian_segunda_ordem(self, X):
-        """Jacobian of `_residual_segunda_ordem` (sparse CSR)."""
+    def _jacobian_second_order(self, X):
+        """Jacobian of `_residual_second_order` (sparse CSR)."""
         N = self.NCells
         n = 2 * (N + 1)
         S = self.scale_energy
         J = lil_matrix((n, n), dtype=float)
         T_ret = X[0:N+1]; T_per = X[N+1:2*(N+1)]
         TRm = np.concatenate([T_ret[:1], 0.5 * (T_ret[:-1] + T_ret[1:])])
-        self.atualiza_estado(self.thermo_retentate, T_ret)
-        self.atualiza_estado(self.thermo_permeate, T_per)
-        self.atualiza_estado(self.thermo_membrane, TRm)
+        self.update_mixture_state(self.thermo_retentate, T_ret)
+        self.update_mixture_state(self.thermo_permeate, T_per)
+        self.update_mixture_state(self.thermo_membrane, TRm)
         Cp_ret = np.array([self.thermo_retentate.props[k]["bulk"].get("cpmolar", 30.0) for k in range(N+1)])
         Cp_perm = np.array([self.thermo_permeate.props[k]["bulk"].get("cpmolar", 30.0) for k in range(N+1)])
         Cp_memb = np.array([0.0 if k == 0 else self.thermo_membrane.props[k]["bulk"].get("cpmolar", 30.0) for k in range(N+1)])
@@ -278,24 +278,24 @@ class EnergyBalanceHFM:
             J[r, k-1] += (a + 0.5 * ua) / S
             J[r, k] += (a + 0.5 * ua) / S
         if self.FMembNeg is not None:
-            self._soma_contra_jacobiano(J, T_per)
+            self._counter_sum_jacobian(J, T_per)
         inv = 1.0 / max(self.T_ret_in, 1.0)
-        if self.ponta is None:
+        if self.tip is None:
             J[2*N+1, (N+1) + N] = inv
             J[2*N+1, (N+1) + N-1] = -2.0 * inv
             J[2*N+1, (N+1) + N-2] = inv
         else:
             # same approximation as the rest of this Jacobian: dh/dT = c_p and U constant within the step
-            if self._ponta_U_cpM is None:
-                self._residuo_ponta(T_ret[N], T_per[N], self.thermo_permeate.props[N]["bulk"]["hmolar"])
-            U, cpM = self._ponta_U_cpM
-            Jt = float(self.ponta["J"])
+            if self._tip_U_cpM is None:
+                self._tip_residual(T_ret[N], T_per[N], self.thermo_permeate.props[N]["bulk"]["hmolar"])
+            U, cpM = self._tip_U_cpM
+            Jt = float(self.tip["J"])
             D = (Jt * 30.0 + U) * max(self.T_ret_in, 1.0)
             J[2*N+1, (N+1) + N] = (Jt * Cp_perm[N] + U) / D
             J[2*N+1, N] = (-Jt * cpM - U) / D
         return J.tocsr()
 
-    def _sparsity_segunda_ordem(self):
+    def _sparsity_second_order(self):
         """Sparsity pattern of the second-order Jacobian."""
         N = self.NCells
         n = 2 * (N + 1)
@@ -305,7 +305,7 @@ class EnergyBalanceHFM:
             for row in (k, N + k):
                 for c in (k-1, k, (N+1) + k-1, (N+1) + k):
                     M[row, c] = 1
-        cols = ((N+1) + N, (N+1) + N-1, (N+1) + N-2) if self.ponta is None else ((N+1) + N, N)
+        cols = ((N+1) + N, (N+1) + N-1, (N+1) + N-2) if self.tip is None else ((N+1) + N, N)
         for c in cols:
             M[2*N+1, c] = 1
         return M
@@ -316,8 +316,8 @@ class EnergyBalanceHFM:
         X = [T_R[0..N], T_P[0..N]]. Rows: T_R[0] = T_in; retentate enthalpy balance of each cell (enthalpy carried by the flows,
         by the permeating flux and the heat exchanged U A (T_R - T_P)); permeate balance of each cell; the sealed-end row
         (tip balance or extrapolation in second order, T_P[N] = T_R[N] in upwind). Rows divided by the energy scale."""
-        if self.esquema == "segunda_ordem":
-            return self._residual_segunda_ordem(X)
+        if self.scheme == "second_order":
+            return self._residual_second_order(X)
         NCells = self.NCells
         
         # np.clip removed: bounds in least_squares are the right tool.
@@ -334,9 +334,9 @@ class EnergyBalanceHFM:
         Res_Vec[0] = (T_ret[0] - self.T_ret_in) / max(self.T_ret_in, 1.0)
 
         # Update the property objects
-        self.atualiza_estado(self.thermo_retentate, T_ret)
-        self.atualiza_estado(self.thermo_permeate, T_per)
-        self.atualiza_estado(self.thermo_membrane, T_ret)
+        self.update_mixture_state(self.thermo_retentate, T_ret)
+        self.update_mixture_state(self.thermo_permeate, T_per)
+        self.update_mixture_state(self.thermo_membrane, T_ret)
 
         # ----------------------------
         # Precompute enthalpies
@@ -354,7 +354,7 @@ class EnergyBalanceHFM:
             # coefficient is supplied. This path had never run before: it was
             # unreachable while the property class withheld the transport
             # properties.
-            _area_node = area_da_celula_por_no(self.geom.AREA_SEG)
+            _area_node = cell_area_per_node(self.geom.AREA_SEG)
             self.UA = _area_node * np.array(
                 [0.0 if k == 0 else self.UCalculation.calculate(k, self.thermo_retentate.props, self.thermo_permeate.props, self.FPerm, self.FRet)
                  for k in range(NCells+1)]
@@ -400,13 +400,13 @@ class EnergyBalanceHFM:
         # closes the system without affecting any other unknown.
         Res_Vec[2*NCells+1] = (T_per[NCells] - T_ret[NCells]) / max(self.T_ret_in, 1.0)
         if self.FMembNeg is not None:
-            self._soma_contra_residuo(Res_Vec, T_per)
+            self._counter_sum_residual(Res_Vec, T_per)
         return Res_Vec
 
     def jacobian(self, X):
         """Jacobian of `residual` (sparse CSR), with the same row scaling."""
-        if self.esquema == "segunda_ordem":
-            return self._jacobian_segunda_ordem(X)
+        if self.scheme == "second_order":
+            return self._jacobian_second_order(X)
         NCells = self.NCells
         n = 2 * (NCells + 1)
         S = self.scale_energy  # SAME scale factor as in the residual
@@ -416,12 +416,12 @@ class EnergyBalanceHFM:
         T_ret = X[0:NCells+1]
         T_per = X[NCells+1:2*(NCells+1)]
 
-        # 1. Actualizar propiedades para obtener Cp exacto
-        self.atualiza_estado(self.thermo_retentate, T_ret)
-        self.atualiza_estado(self.thermo_permeate, T_per)
-        self.atualiza_estado(self.thermo_membrane, T_ret)
+        # 1. Update the properties to get the exact Cp
+        self.update_mixture_state(self.thermo_retentate, T_ret)
+        self.update_mixture_state(self.thermo_permeate, T_per)
+        self.update_mixture_state(self.thermo_membrane, T_ret)
 
-        # 2. Extraer Cp molar (con fallback a 30 J/mol-K por seguridad)
+        # 2. Molar Cp (30 J/(mol K) if it is missing)
         Cp_ret = np.array([self.thermo_retentate.props[k]["bulk"].get("cpmolar", 30.0) for k in range(NCells+1)])
         Cp_perm = np.array([self.thermo_permeate.props[k]["bulk"].get("cpmolar", 30.0) for k in range(NCells+1)])
         Cp_memb = np.array([0.0 if k == 0 else self.thermo_membrane.props[k]["bulk"].get("cpmolar", 30.0) for k in range(NCells+1)])
@@ -429,7 +429,7 @@ class EnergyBalanceHFM:
         # 3. Boundary condition (derivative of (T - T_in) / T_in)
         J[0, 0] = 1.0 / max(self.T_ret_in, 1.0)
 
-        # 4. Nodos internos
+        # 4. Inner nodes
         for k in range(1, NCells + 1):
             UA_k = self.UA[k]
             
@@ -449,14 +449,14 @@ class EnergyBalanceHFM:
         J[2 * NCells + 1, (NCells + 1) + NCells] = inv
         J[2 * NCells + 1, NCells] = -inv
         if self.FMembNeg is not None:
-            self._soma_contra_jacobiano(J, T_per)
+            self._counter_sum_jacobian(J, T_per)
 
         return J.tocsr()
 
     def build_jac_sparsity(self):
         """Sparsity pattern of the Jacobian of `residual`."""
-        if self.esquema == "segunda_ordem":
-            return self._sparsity_segunda_ordem()
+        if self.scheme == "second_order":
+            return self._sparsity_second_order()
         NCells = self.NCells
         n = 2 * (NCells + 1)
         Spa_Mat = lil_matrix((n, n), dtype=int)

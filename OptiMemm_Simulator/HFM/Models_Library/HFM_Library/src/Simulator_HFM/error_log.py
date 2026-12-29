@@ -1,17 +1,17 @@
 """Log of the candidates skipped after an unexpected failure.
 
 Moved out of `Simulator_Run_HFM` in the mechanical split of 10-Sep-2026 (step 3). The "cannot write the log" warning
-is given once per process; its flag lives in `_ESTADO` here (it was `SimulatorRunHFM._errlog_warned`). The class still
+is given once per process; its flag lives in `_STATE` here (it was `SimulatorRunHFM._errlog_warned`). The class still
 exposes `_log_errored_candidate` and `_write_errored_log`.
 """
 
 
-class _Estado:
+class _State:
     """Process-wide flag: the "cannot write the log" warning was already given."""
-    avisado = False
+    warned = False
 
 
-_ESTADO = _Estado()
+_STATE = _State()
 
 
 def log_errored_candidate(sim, exc: BaseException) -> None:
@@ -22,7 +22,7 @@ def log_errored_candidate(sim, exc: BaseException) -> None:
     auditable. Written to `errored_candidates.log` in the working directory
     (the project root for the batch runs), or, since 28-Nov-2026, to the
     run's own `errored_candidates_<scenario>.log` next to the results when the
-    run script asks for it (`logs_corrida`), with the full traceback, because
+    run script asks for it (`run_logs`), with the full traceback, because
     the useful information here is the exception chain -- the surface error
     is usually several frames away from the cause.
     """
@@ -65,8 +65,8 @@ def log_errored_candidate(sim, exc: BaseException) -> None:
                   f"{type(exc).__name__}: {exc}")
         path = os.path.join(os.getcwd(), "errored_candidates.log")
         # One log per run, next to the results, when the run script asks for it (28-Nov-2026, item 17).
-        from .logs_corrida import caminho as _caminho_log
-        path = _caminho_log("errored_candidates.log", path)
+        from .run_logs import log_path as _log_path
+        path = _log_path("errored_candidates.log", path)
         sim._write_errored_log(path, header, exc, traceback)
     except Exception as log_exc:      # pragma: no cover - last-resort guard
         print(f"[ERRORED] candidate skipped, and the logger itself failed "
@@ -87,8 +87,8 @@ def write_errored_log(path, header, exc, traceback) -> None:
         # Do NOT swallow this: losing the record would leave no trace that
         # candidates were dropped at all. Warned once, then the console
         # line below is the only remaining evidence.
-        if not getattr(_ESTADO, "avisado", False):
-            _ESTADO.avisado = True
+        if not getattr(_STATE, "warned", False):
+            _STATE.warned = True
             print(f"[ERRORED] WARNING: cannot write {path} "
                   f"({type(write_exc).__name__}: {write_exc}). Errored "
                   f"candidates will appear on the console only.", flush=True)

@@ -43,16 +43,16 @@ def wassiljewa_mason_saxena(x, k, mu, M):
     k = np.asarray(k, dtype=float)
     mu = np.asarray(mu, dtype=float)
     M = np.asarray(M, dtype=float)
-    bons = (x > 0) & np.isfinite(k) & np.isfinite(mu)
-    if not np.any(bons):
+    good = (x > 0) & np.isfinite(k) & np.isfinite(mu)
+    if not np.any(good):
         return float('nan')
-    x, k, mu, M = x[bons], k[bons], mu[bons], M[bons]
+    x, k, mu, M = x[good], k[good], mu[good], M[good]
     phi = phi_wilke(mu, M)
     return float(np.sum(x * k / (phi @ x)))
 
 
 def chung(T, M, Tc, omega, cv_molar, eta):
-    """Condutividade do gas puro diluido por Chung [W/(m K)]. M em kg/mol, cv em J/(mol K), eta em Pa s."""
+    """Conductivity of the dilute pure gas by Chung [W/(m K)]. M in kg/mol, cv in J/(mol K), eta in Pa s."""
     alpha = cv_molar / R - 1.5
     beta = 0.7862 - 0.7109 * omega + 1.3168 * omega ** 2
     Z = 2.0 + 10.5 * (T / Tc) ** 2
@@ -62,25 +62,25 @@ def chung(T, M, Tc, omega, cv_molar, eta):
 
 
 @lru_cache(maxsize=4096)
-def puro_diluido(nome, T):
+def dilute_pure(name, T):
     """(k, mu) of the pure component at T and 1 bar: CoolProp; k by Chung when CoolProp has no conductivity model."""
     import CoolProp.CoolProp as CP
     T = float(T)
-    mu = CP.PropsSI('V', 'T', T, 'P', 1e5, nome)
+    mu = CP.PropsSI('V', 'T', T, 'P', 1e5, name)
     try:
-        k = CP.PropsSI('L', 'T', T, 'P', 1e5, nome)
+        k = CP.PropsSI('L', 'T', T, 'P', 1e5, name)
     except Exception:
-        k = chung_do_coolprop(nome, T, mu)
+        k = chung_from_coolprop(name, T, mu)
     return float(k), float(mu)
 
 
-def chung_do_coolprop(nome, T, eta=None):
+def chung_from_coolprop(name, T, eta=None):
     """Chung with Tc, omega, M and ideal-gas Cv (and the viscosity, if not given) from CoolProp."""
     import CoolProp.CoolProp as CP
-    M = CP.PropsSI('M', nome)
-    Tc = CP.PropsSI('Tcrit', nome)
-    omega = CP.PropsSI('acentric', nome)
-    cv = CP.PropsSI('CP0MOLAR', 'T', T, 'P', 1e5, nome) - R
+    M = CP.PropsSI('M', name)
+    Tc = CP.PropsSI('Tcrit', name)
+    omega = CP.PropsSI('acentric', name)
+    cv = CP.PropsSI('CP0MOLAR', 'T', T, 'P', 1e5, name) - R
     if eta is None:
-        eta = CP.PropsSI('V', 'T', T, 'P', 1e5, nome)
+        eta = CP.PropsSI('V', 'T', T, 'P', 1e5, name)
     return chung(T, M, Tc, omega, cv, eta)

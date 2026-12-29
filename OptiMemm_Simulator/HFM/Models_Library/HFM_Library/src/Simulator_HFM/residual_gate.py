@@ -8,13 +8,13 @@ when a measure exceeds its limit; with the ladder exhausted the candidate is UNR
 
 The measures, all dimensionless:
 
-  massa_global   max_i |F_feed,i - F_R,out,i - F_P,out,i| / total F_feed
-  massa_celulas  max_k,i of the balance of cell k on both sides, with the SIGNED flux, / total F_feed
-  lei_permeacao  max_k,i |J_k,i - Q_i A_k (f_R,k,i - f_P,k-1,i)| / max |J|  (upwind; partial pressures without
-                 fugacity; in second order, the mean-state fugacities of the volume, segunda_ordem.forca_motriz)
-  pressao        max |P - pressure_drop(F)| / P_feed, recomputing the pressure drop at the final flows
-  energia        norm of the scaled energy residual at the solution returned by the solver
-  permeancia     max_k,i |Q(final state) - Q used in the last pass| / Q, state-dependent membrane only (author's
+  mass_global   max_i |F_feed,i - F_R,out,i - F_P,out,i| / total F_feed
+  mass_cells  max_k,i of the balance of cell k on both sides, with the SIGNED flux, / total F_feed
+  permeation_law  max_k,i |J_k,i - Q_i A_k (f_R,k,i - f_P,k-1,i)| / max |J|  (upwind; partial pressures without
+                 fugacity; in second order, the mean-state fugacities of the volume, second_order.driving_force)
+  pressure        max |P - pressure_drop(F)| / P_feed, recomputing the pressure drop at the final flows
+  energy_balance        norm of the scaled energy residual at the solution returned by the solver
+  permeance_profile     max_k,i |Q(final state) - Q used in the last pass| / Q, state-dependent membrane only (author's
                  decision of 17-Dec-2026, SIMULATOR_CHANGELOG SS3ff); absent with a constant permeance
 
 The limits sit far above what a converged state shows (measured on the 21 golden-master candidates and the six optima;
@@ -22,26 +22,26 @@ see SIMULATOR_CHANGELOG) and far below what a solver that stopped in the wrong p
 """
 import numpy as np
 
-from .segunda_ordem import q_volumes
+from .second_order import q_volumes
 
-LIMITES = {
-    'massa_global': 1e-6,
-    'massa_celulas': 1e-6,
-    'lei_permeacao': 1e-3,
-    'pressao': 1e-4,
-    'energia': 1e-5,
-    'permeancia': 1e-6,
+LIMITS = {
+    'mass_global': 1e-6,
+    'mass_cells': 1e-6,
+    'permeation_law': 1e-3,
+    'pressure': 1e-4,
+    'energy_balance': 1e-5,
+    'permeance_profile': 1e-6,
 }
 
 
-def residuos_finais(sim, FFeed, FR, FP, J, Q, AREA_SEG, fR, fP, PR, PP, ZR, ZP, T_guess, NCells, props, R,
-                    usa_fugacidade, residuo_energia, forca_media=None):
+def final_residuals(sim, FFeed, FR, FP, J, Q, AREA_SEG, fR, fP, PR, PP, ZR, ZP, T_guess, NCells, props, R,
+                    uses_fugacity, energy_residual, mean_driving_force=None):
     """Residual measures of the final state (dict name -> value).
 
     FR, FP: component flows at the nodes, one tube [mol/s]; J: component flux of cell k (row 0 unused), signed; fR, fP:
-    nodal fugacities [Pa] (used only with `usa_fugacidade`); PR, PP: nodal pressures [Pa]; T_guess: the temperatures
-    the mass balance used [K]; residuo_energia: final norm of the energy solver, or None. forca_media: in second order,
-    (dR, dP) of the mean state of each volume, (N, nc), from `segunda_ordem.forca_motriz`; the permeation law is
+    nodal fugacities [Pa] (used only with `uses_fugacity`); PR, PP: nodal pressures [Pa]; T_guess: the temperatures
+    the mass balance used [K]; energy_residual: final norm of the energy solver, or None. mean_driving_force: in second order,
+    (dR, dP) of the mean state of each volume, (N, nc), from `second_order.driving_force`; the permeation law is
     checked with them instead of the upwind ones.
 
     Contract with the simulator (28-Nov-2026, review of 24-Nov, item 12; list checked on the syntax tree):
@@ -54,28 +54,28 @@ def residuos_finais(sim, FFeed, FR, FP, J, Q, AREA_SEG, fR, fP, PR, PP, ZR, ZP, 
     J = np.asarray(J, dtype=float)
     PR = np.asarray(PR, dtype=float)
     PP = np.asarray(PP, dtype=float)
-    escala = max(float(FFeed.sum()), 1e-300)
+    scale = max(float(FFeed.sum()), 1e-300)
     N = int(NCells)
     out = {}
 
-    out['massa_global'] = float(np.max(np.abs(FFeed - FR[N] - FP[0]))) / escala
+    out['mass_global'] = float(np.max(np.abs(FFeed - FR[N] - FP[0]))) / scale
     cel_R = np.abs(FR[:-1] - FR[1:] - J[1:])
     cel_P = np.abs(FP[:-1] - FP[1:] - J[1:])
-    out['massa_celulas'] = float(max(cel_R.max(), cel_P.max())) / escala
+    out['mass_cells'] = float(max(cel_R.max(), cel_P.max())) / scale
 
     A = np.asarray(AREA_SEG, dtype=float)
-    if usa_fugacidade:
+    if uses_fugacity:
         dR, dP = np.asarray(fR, dtype=float), np.asarray(fP, dtype=float)
     else:
         dR = PR[:, None] * np.asarray(ZR, dtype=float)
         dP = PP[:, None] * np.asarray(ZP, dtype=float)
-    if forca_media is not None:
-        # Q of the volumes, (N, nc) with a state-dependent membrane, (1, nc) if fixed (SS3fd, `segunda_ordem.q_volumes`)
-        previsto = q_volumes(Q) * A[:, None] * (np.asarray(forca_media[0], dtype=float)
-                                                - np.asarray(forca_media[1], dtype=float))
+    if mean_driving_force is not None:
+        # Q of the volumes, (N, nc) with a state-dependent membrane, (1, nc) if fixed (SS3fd, `second_order.q_volumes`)
+        predicted = q_volumes(Q) * A[:, None] * (np.asarray(mean_driving_force[0], dtype=float)
+                                                - np.asarray(mean_driving_force[1], dtype=float))
     else:
-        previsto = q_volumes(Q) * A[:, None] * (dR[1:N + 1] - dP[0:N])
-    out['lei_permeacao'] = float(np.max(np.abs(J[1:N + 1] - previsto))) / max(float(np.max(np.abs(J[1:N + 1]))),
+        predicted = q_volumes(Q) * A[:, None] * (dR[1:N + 1] - dP[0:N])
+    out['permeation_law'] = float(np.max(np.abs(J[1:N + 1] - predicted))) / max(float(np.max(np.abs(J[1:N + 1]))),
                                                                              1e-300)
 
     if sim.pressure_drop:
@@ -85,14 +85,14 @@ def residuos_finais(sim, FFeed, FR, FP, J, Q, AREA_SEG, fR, fP, PR, PP, ZR, ZP, 
                                              np.asarray(T_guess, dtype=float), N, props, R)
         finally:
             sim._pressure_violated = _flag
-        out['pressao'] = float(max(np.max(np.abs(PRn - PR)), np.max(np.abs(PPn - PP)))) / float(PR[0])
+        out['pressure'] = float(max(np.max(np.abs(PRn - PR)), np.max(np.abs(PPn - PP)))) / float(PR[0])
 
-    if residuo_energia is not None:
-        out['energia'] = float(residuo_energia)
+    if energy_residual is not None:
+        out['energy_balance'] = float(energy_residual)
     return out
 
 
-def violacoes(residuos, limites=None):
+def violations(residuals, limits=None):
     """{name: (value, limit)} of the measures beyond their limit. NaN counts as beyond."""
-    limites = LIMITES if limites is None else limites
-    return {k: (v, limites[k]) for k, v in residuos.items() if k in limites and not (v <= limites[k])}
+    limits = LIMITS if limits is None else limits
+    return {k: (v, limits[k]) for k, v in residuals.items() if k in limits and not (v <= limits[k])}

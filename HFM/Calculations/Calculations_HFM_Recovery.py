@@ -17,7 +17,7 @@
 # Optional entries of Model_Parameters, with the value used when the example does not give them:
 #   UseFugacity (True)          driving force in fugacities; False = partial pressures, as in the former model
 #   EOS ('PR')                  'PR' or 'HEOS'
-#   ESQUEMA_AXIAL ('segunda_ordem')   'upwind' gives the first-order scheme of the former model
+#   AXIAL_SCHEME ('second_order')   'upwind' gives the first-order scheme of the former model
 #   SIM_TIME_BUDGET_S (10), iteration_tolerance (1e-6), max_num_iterations (2000), solver_tolerance (1e-6),
 #   ENERGY_CONVERGENCE_TOL (1e-2), K_POLYMER (0.2), SUPPORT_POROSITY (0.5)
 # EnthalpyMode belonged to the former model and is not used.
@@ -45,7 +45,23 @@ from Common.MembraneProperties.Membrane_Permeance import MembranePermeance
 #region Calculations
 
 def Simulate_HFM(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
+    """
+    Simulate one membrane module and return the results object of the simulator.
 
+    L, D       length and shell diameter of the module (m)
+    dfo, dfi   outer and inner diameter of the fibers (m)
+    Void_Frac  void fraction of the shell (-)
+    m_p        Model_Parameters of the example
+    Ntf        number of fibers
+
+    Main fields of the result (index 0 = feed end, index -1 = closed end of the fibers):
+    feasible           False = no solution, or not resolved; infeasible_reason says why
+    FRet, ZRet         flow (mol/s) and mole fractions of the retentate; it leaves at index -1
+    FPerm, ZPerm       flow (mol/s) and mole fractions of the permeate; it leaves at index 0
+    PRetCell, PPermCell   pressures (Pa);  T_ret, T_per   temperatures (K), if Energy_bool is True
+    """
+
+    # The whole fiber wall is taken as the selective layer: permeance = permeability S / wall thickness
     thickness = float(np.ravel((dfo - dfi) / 2)[0])
 
     sim = SimulatorRunHFM()
@@ -79,7 +95,7 @@ def Simulate_HFM(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
     sim.calculate_dew_temperature = False
 
     # Numerical scheme and tolerances
-    sim.esquema_axial = m_p.get('ESQUEMA_AXIAL', 'segunda_ordem')
+    sim.axial_scheme = m_p.get('AXIAL_SCHEME', 'second_order')
     sim.time_budget_s = m_p.get('SIM_TIME_BUDGET_S', 10)
     sim.iteration_tolerance = m_p.get('iteration_tolerance', 1e-6)
     sim.max_num_iterations = m_p.get('max_num_iterations', 2000)
@@ -89,8 +105,10 @@ def Simulate_HFM(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
     return sim.run()
 
 def model_HFM_Outlet(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
-
-    # Outlet streams of the membrane (flows in mol/s)
+    """
+    Outlet streams of the membrane, used to feed the column (HFM_DC_2FEEDS). Flows in mol/s, mole fractions in the
+    order of COMPONENTS. Stops with an error if the module has no solution, because there would be nothing to send.
+    """
     results = Simulate_HFM(L,D,dfo,dfi,Void_Frac,m_p,Ntf)
 
     if not results.feasible:
@@ -104,6 +122,11 @@ def model_HFM_Outlet(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
     }
 
 def model_HFM_Recovery(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
+    """
+    The two values compared with 'MAX_COMP_RET AND MAX_REC_PERM' in the enumeration:
+    [mole fraction of KEY_COMPONENT_COMP_RET in the retentate, fraction of KEY_COMPONENT_RECOVERY_PERM that is lost
+    to the permeate]. A candidate without a solution returns [1, 1], which does not meet the limits.
+    """
 
     results = Simulate_HFM(L,D,dfo,dfi,Void_Frac,m_p,Ntf)
 
@@ -114,6 +137,7 @@ def model_HFM_Recovery(L,D,dfo,dfi,Void_Frac,m_p,Ntf):
         print('Simulation UNRESOLVED (not proven infeasible)' if unresolved else 'Simulation without a solution')
         return np.array([1.0, 1.0])
 
+    # Loss = flow of the component in the permeate outlet / flow in the feed
     Key_Comp_index_Perm = m_p['COMPONENTS'].index(m_p['KEY_COMPONENT_RECOVERY_PERM'])
     Key_Comp_index_Ret = m_p['COMPONENTS'].index(m_p['KEY_COMPONENT_COMP_RET'])
     Rec_Perm = ((results.FPerm[0] * results.ZPerm[0][Key_Comp_index_Perm])

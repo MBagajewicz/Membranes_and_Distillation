@@ -55,7 +55,12 @@ For each 'HFM' Type_Equipment the following data are required:
             'KEY_COMPONENT_COMP_RET': 'CO2', # Component that has a max molar fraction value acceptable at retentate
             'Energy_bool': False, #Boolean to evaluate energy balance
             'Pressure_Drop_bool': False, # Boolean to evaluate pressure drop
-            'EnthalpyMode': 'NoMix', # Mix = real mixture enthalpy from Peng–Robinson EOS // NoMix = ideal/averaged enthalpy assumption
+            'EnthalpyMode': 'NoMix', # Not used since 29-Dec-2026 (option of the former simulator)
+            # Optional entries of the simulator (all of them are explained in HFM/README.md):
+            'UseFugacity': True, # True (default) = fugacity driving force; False = partial pressures. Use False if the feed is not a gas
+            'EOS': 'PR', # Equation of state: 'PR' (default) or 'HEOS'
+            'AXIAL_SCHEME': 'second_order', # 'second_order' (default) or 'upwind'
+            'SIM_TIME_BUDGET_S': 10, # Maximum time for one candidate (s)
 
             'M': np.array([44.01e-3, 16.04e-3,28.02e-3]), # Molar Mass [CO2, CH4,N2] (kg/mol)
             'MU': np.array([1.48e-5, 1.11e-5,2.85e-5]),  # Viscosities [CO2, CH4,N2] (Pa·s)
@@ -92,8 +97,7 @@ For each 'HFM' Type_Equipment the following data are required:
             'LDUB': 15,                   # Upper bound on L/D
 
             'MAX_COMP_RET AND MAX_REC_PERM': np.array([0.03,0.30]), #Max molar fraction of unwanted component at Retentate and max recovery of component you don't want to lose at permeate.
-            #Proxy recovery for trimming
-            'X_RET_KEY_MAX_PROXY': 0.03 #Proxy for maximum mass transfer (considering the unwanted component as the most permeable, checks if at max mass transfer it achieves <x% molar fraction)
+            'X_RET_KEY_MAX_PROXY': 0.03 # Not used since 29-Dec-2026: the area cut uses the first value of the line above
 
         }
 }
@@ -287,15 +291,15 @@ Example11 = {
             'U': 4,  # float or None
 
             # Mechanical stress constants
-            # Valores retirados da tabela 13.12 de 'Properties of Polymers' do Van Krevelen
-            #                              >> PARA POLI-IMIDAS <<
-            'E': 3e9,  # Módulo de Young (Pa)
-            'sigma_y': 75e6,  # Tensão de escoamento (Pa)
-            'nu': 0.42,  # Coeficiente de Poisson
-            # A tabela é para polímero "unmodified". O CO2 vai baixar esses valores através da plastificação.
-            'degradation_factor': 0.7,  # fator de 0.7 foi escolhido com base no valor de fator de segurança
+            # Using table 13.12 from Van Krevelen's 'Properties of Polymers'
+            #                              >> FOR POLY-IMIDES <<
+            'E': 3e9,  # Young Modulus (Pa)
+            'sigma_y': 75e6,  # Yield stress (Pa)
+            'nu': 0.42,  # Poisson's Coefficient
+            # The table is for "unmodified" polymer. CO2 lowers these values by plasticization.
+            'degradation_factor': 0.7,  # 0.7 was chosen based on the value of the safety factor
             'safety_factor': 3.0,
-            # três vezes a espessura mínima calculada no polímero virgem já considerando o fator de degradação
+            # multiplies the pressure difference in the minimum wall thickness, together with the degradation factor
 
             # Solver options
             'N_Partitions': 50,

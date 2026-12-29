@@ -21,8 +21,8 @@ def Mean_Viscosity_Mix(fractions,MU,M):
         fractions has len = n_comp
     """
     SQRT_M = np.sqrt(M)
-    soma = np.sum(fractions)
-    y = fractions / soma # Normalização por segurança
+    total = np.sum(fractions)
+    y = fractions / total # normalized for safety
     num = np.sum(y * MU * SQRT_M)
     den = np.sum(y * SQRT_M)
     return num / np.maximum(den, 1e-12)

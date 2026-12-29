@@ -13,7 +13,7 @@
 #endregion
 
 from ..Simulation_Deadline import SimulationTimeout, check as _deadline_check
-from ..falhas import RungNotConverged
+from ..failures import RungNotConverged
 
 
 # Import NumPy for numerical operations and array handling
@@ -96,7 +96,7 @@ class EnergyBalanceSolverHFM:
             return self._solve_lsq(x0, tol, maxfev, verbose, t0)
 
         # Final residual, for the simulator gate (code review C1).
-        self.residuo_final = float(rn)
+        self.final_residual = float(rn)
 
         elapsed = _time.time() - t0
         if verbose:
@@ -164,7 +164,7 @@ class EnergyBalanceSolverHFM:
 
         # Final residual, for the simulator gate (code review C1): the `success` of least squares says that a stopping
         # criterion was met, not that the residual is small.
-        self.residuo_final = float(np.linalg.norm(result.fun))
+        self.final_residual = float(np.linalg.norm(result.fun))
 
         # Number of axial segments
         NCells = self.module.NCells

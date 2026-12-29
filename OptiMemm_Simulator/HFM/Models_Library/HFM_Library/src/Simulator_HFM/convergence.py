@@ -1,6 +1,6 @@
 """Diagnosis and acceleration of the fixed-point loops.
 
-`classify_outer` says HOW the outer loop failed (oscillating, stalled, descending); `passo_adaptativo` (relaxation step
+`classify_outer` says HOW the outer loop failed (oscillating, stalled, descending); `adaptive_step` (relaxation step
 of the outer loops) tries to make it fail less. `anderson_extrapolate` was removed on 28-Nov-2026 (decision D17,
 SIMULATOR_CHANGELOG SS3ei): measured, it no longer helped the outer pressure loop or the implicit march. Moved out of `Simulator_Run_HFM` in the mechanical split of 10-Sep-2026 with unchanged bodies.
 """
@@ -47,10 +47,10 @@ def classify_outer(errs):
     return "descending", stats
 
 
-def passo_adaptativo(alpha: float, erro: float, erro_anterior: float, minimo: float, maximo: float) -> float:
-    """Adaptive relaxation step of the outer fixed points: x1.25 (up to `maximo`) when the error fell, x0.5 (down to
-    `minimo`) otherwise. One place for the schedule shared by the fugacity branches, the pressure-drop branch and the
+def adaptive_step(alpha: float, err_value: float, err_previous: float, minimum: float, maximum: float) -> float:
+    """Adaptive relaxation step of the outer fixed points: x1.25 (up to `maximum`) when the error fell, x0.5 (down to
+    `minimum`) otherwise. One place for the schedule shared by the fugacity branches, the pressure-drop branch and the
     energy coupling (review of 24-Nov, item 9, 28-Nov-2026). Two loops keep their own schedules on purpose: the damping
     ratchet of `solve_partial_pressure_fast` (measured, see its comments) and the damped Picard of the march."""
-    return min(alpha * 1.25, maximo) if erro < erro_anterior else max(alpha * 0.5, minimo)
+    return min(alpha * 1.25, maximum) if err_value < err_previous else max(alpha * 0.5, minimum)
 

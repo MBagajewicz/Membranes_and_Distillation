@@ -17,7 +17,7 @@
 # Import NumPy for numerical operations
 import numpy as np
 from ..Simulation_Deadline import SimulationTimeout
-from ..falhas import RungNotConverged
+from ..failures import RungNotConverged
 
 # Import nonlinear least squares solver from SciPy
 from scipy.optimize import least_squares
@@ -187,7 +187,7 @@ class MassBalanceSolverHFM:
             # converged result is the same either way. If the march fails it
             # raises RungNotConverged and the ladder decides; until 28-Nov-2026
             # it fell back silently to the linear solve of rung 1 (item 7, SS3ef). Only the march's own failure
-            # (RungNotConverged, raised by `marcha_implicita`) is caught since 03-Dec-2026 (task 16): any other
+            # (RungNotConverged, raised by `implicit_march`) is caught since 03-Dec-2026 (task 16): any other
             # exception, a configuration or programming error, reaches the containment of run() and is logged.
             if getattr(self.MassBalance, "prefer_marching", False) and \
                     hasattr(self.MassBalance, "solve_marching_fast"):

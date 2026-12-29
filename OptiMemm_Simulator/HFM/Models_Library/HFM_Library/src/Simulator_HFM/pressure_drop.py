@@ -8,7 +8,7 @@ from typing import Any, Tuple
 
 import numpy as np
 
-from .fontes_transporte import fonte_de_viscosidade
+from .transport_sources import viscosity_source
 
 
 def update_pressures(sim, PRetCell: np.ndarray, PPermCell: np.ndarray, FRet: np.ndarray, FPerm: np.ndarray,
@@ -19,10 +19,10 @@ def update_pressures(sim, PRetCell: np.ndarray, PPermCell: np.ndarray, FRet: np.
     Returns: (PRetCell, PPermCell)
 
     Contract with the simulator (28-Nov-2026, review of 24-Nov, item 12; list checked on the syntax tree):
-    reads `sim.geometry`, `sim.feed`, `sim.EndRetentatePressure`, `sim.esquema_axial`, `sim.use_fugacity_and_Z` and the
+    reads `sim.geometry`, `sim.feed`, `sim.EndRetentatePressure`, `sim.axial_scheme`, `sim.use_fugacity_and_Z` and the
     lagged Z `sim._Z_ret_last`, `sim._Z_perm_last` (written by `fugacities`). Writes only `sim._pressure_violated`: True
-    if some pressure had to be clamped in this call. Read by `_passada_massa` (infeasible by pressure) and
-    `portao.residuos_finais` (which restores the value after calling this function).
+    if some pressure had to be clamped in this call. Read by `_mass_pass` (infeasible by pressure) and
+    `residual_gate.final_residuals` (which restores the value after calling this function).
     """
     geom = sim.geometry
     K_shell = (192 * geom.NFibers * geom.DiamFiber_o * (geom.DiamShell + geom.NFibers * geom.DiamFiber_o)) / \
@@ -46,13 +46,13 @@ def update_pressures(sim, PRetCell: np.ndarray, PPermCell: np.ndarray, FRet: np.
     # too. The pressures used are the ones ENTERING the call, those of the previous outer iteration (the same lag as
     # the `props.viscosity(...)` branch and the lagged Z below), which vanishes at convergence. The Reynolds cut reads
     # the same table through `_mu_dos_cortes` (Constraints_and_OF_HFM), SS3bw. 04-Oct-2026: one choice of source
-    # (table, Herning-Zipperer or per-node call), `fontes_transporte.fonte_de_viscosidade`, shared with the
+    # (table, Herning-Zipperer or per-node call), `transport_sources.viscosity_source`, shared with the
     # hydraulics of the converged state (code review C3).
     viscR_all = viscP_all = None
-    _fonte = fonte_de_viscosidade(sim, props)
-    if _fonte is not None:
-        viscR_all = _fonte.viscosidade_nos(PRetCell, TRetAux, ZRet)
-        viscP_all = _fonte.viscosidade_nos(PPermCell, TPermAux, ZPerm)
+    _source = viscosity_source(sim, props)
+    if _source is not None:
+        viscR_all = _source.viscosity_nodes(PRetCell, TRetAux, ZRet)
+        viscP_all = _source.viscosity_nodes(PPermCell, TPermAux, ZPerm)
 
     # Real-gas compressibility in the volumetric-flow term (V_m = Z*R*T/P).
     # Z comes free from the fugacity CoolProp evaluation of the PREVIOUS
@@ -64,7 +64,7 @@ def update_pressures(sim, PRetCell: np.ndarray, PPermCell: np.ndarray, FRet: np.
     _ZR = np.asarray(sim._Z_ret_last, dtype=float) if _useZ else None
     _ZP = np.asarray(sim._Z_perm_last, dtype=float) if _useZ else None
 
-    if sim.EndRetentatePressure is None and getattr(sim, "esquema_axial", "upwind") == "segunda_ordem":
+    if sim.EndRetentatePressure is None and getattr(sim, "axial_scheme", "upwind") == "second_order":
         # SECOND ORDER (proposal of 23-Oct-2026). The simulator equations, dP/dz = -/+ K mu Z R T F / P, are exactly
         # d(P^2)/dz = -/+ 2 K mu Z R T F; the right-hand side integrated by the trapezoidal rule between nodes k-1 and k:
         #   P_R[k]^2 = P_R[k-1]^2 - K_s dz (g_R[k-1] + g_R[k]),  P_P[k]^2 = P_P[k-1]^2 + K_b dz (g_P[k-1] + g_P[k]),

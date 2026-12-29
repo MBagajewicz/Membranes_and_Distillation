@@ -25,26 +25,19 @@ class MixtureProperties:
     - Exposes a single interface to the model
     - Allows changing the calculation method without touching the model
     """
-    # Esta classe atua como um ADAPTER OO:
-    # - Reutiliza funções físicas existentes (procedural)
-    # - Expõe uma interface única para o modelo
-    # - Permite alterar o método de cálculo sem modificar o modelo
+
     def __init__(self, components, MU=None, M=None, method="HZ"):
         """
         Parameters
         ----------
         components : list[str]
             List of components (e.g. ["CO2", "CH4"])
-            Lista de componentes (ex. ["CO2", "CH4"])
         MU : array-like, optional
             Pure viscosities [Pa.s] (required for HZ)
-            Viscosidades puras [Pa.s] (necessário para HZ)
         M : array-like, optional
             Molecular weights [kg/kmol] (required for HZ)
-            Pesos moleculares [kg/kmol] (necessário para HZ)
         method : str
             Viscosity method: "HZ" or "CoolProp"
-            Método de viscosidade: "HZ" ou "CoolProp"
         """
         self.components = components
         self.MU = MU
@@ -53,16 +46,12 @@ class MixtureProperties:
 
     # ==========================================================
     # PUBLIC INTERFACE (the ONLY one the model should use)
-    # INTERFACE PÚBLICA (a ÚNICA que o modelo deve usar)
     # ==========================================================
     def viscosity(self, mol_fractions, T=None, P=None):
         """
         Returns the mixture viscosity.
 
         The HFM model only calls this method.
-        Retorna a viscosidade da mistura.
-
-        O modelo HFM chama apenas este método.
         """
         if self.method == "HZ":
             return self._viscosity_HZ(mol_fractions)
@@ -73,26 +62,22 @@ class MixtureProperties:
         else:
             raise ValueError(
                 f"Unsupported viscosity method: {self.method}"
-                f"Método de viscosidade não suportado: {self.method}"
             )
 
     # ==========================================================
     # INTERNAL IMPLEMENTATIONS
-    # IMPLEMENTAÇÕES INTERNAS
     # ==========================================================
     def _viscosity_HZ(self, mol_fractions):
         """
         Mixture viscosity – Herning & Zipperer
-        Viscosidade da mistura – Herning & Zipperer
         """
         if self.MU is None or self.M is None:
             raise ValueError(
-                "HZ method requires MU and M, individual component viscosity and molecular weigth"
-                "Método HZ requer MU e M, viscosidades puras y pesos moleculares"
+                "HZ method requires MU and M, individual component viscosity and molecular weight"
             )
 
-        soma = np.sum(mol_fractions)
-        if soma < 1e-12:
+        total = np.sum(mol_fractions)
+        if total < 1e-12:
             return np.mean(self.MU)
 
         return Mean_Viscosity_Mix(
@@ -151,10 +136,10 @@ class MixtureProperties:
         except ImportError as exc:
             raise ImportError("CoolProp is not installed.") from exc
 
-        estado = getattr(self, "_estado_mistura", None)
-        if estado is None:
+        mix_state = getattr(self, "_mixture_state", None)
+        if mix_state is None:
             try:
-                estado = CP.AbstractState("HEOS", "&".join(self.components))
+                mix_state = CP.AbstractState("HEOS", "&".join(self.components))
             except Exception as exc:
                 raise ValueError(
                     f"CoolProp could not build a mixture state for "
@@ -162,13 +147,13 @@ class MixtureProperties:
                     f"canonical ones (e.g. 'CarbonDioxide', not 'CO2'), and the "
                     f"binary interaction parameters must exist for every pair."
                 ) from exc
-            estado.specify_phase(CoolProp.iphase_gas)
-            self._estado_mistura = estado
+            mix_state.specify_phase(CoolProp.iphase_gas)
+            self._mixture_state = mix_state
 
         y = np.asarray(mol_fractions, dtype=float)
-        soma = float(np.sum(y))
-        if soma <= 0.0:
+        total = float(np.sum(y))
+        if total <= 0.0:
             raise ValueError("mol_fractions sum to zero: composition undefined.")
-        estado.set_mole_fractions(list(y / soma))
-        estado.update(CoolProp.PT_INPUTS, float(P), float(T))
-        return float(estado.viscosity())
+        mix_state.set_mole_fractions(list(y / total))
+        mix_state.update(CoolProp.PT_INPUTS, float(P), float(T))
+        return float(mix_state.viscosity())

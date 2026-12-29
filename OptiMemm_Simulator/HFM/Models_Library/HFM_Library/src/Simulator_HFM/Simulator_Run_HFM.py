@@ -19,7 +19,7 @@
 #  0.9       06-Oct-2026    João Tupinambá                 Permeances matched to the feed by component NAME;
 #                                                          heat_transfer_coef = 0 is an adiabatic membrane (SS3cs)
 #  1.0       03-Nov-2026    João Tupinambá                 Second order: T_P[N] from the exact sealed-end energy
-#                                                          balance, fechamento_ponta = 'balanco' (SS3dj)
+#                                                          balance, tip_closure = 'balance' (SS3dj)
 #  1.1       28-Nov-2026    João Tupinambá                 _run_impl split into one method per section (SS3ea);
 #                                                          comments in English, history in SIMULATOR_CHANGELOG (SS3ec)
 ##################################################################################################################
@@ -40,7 +40,7 @@ from Common.PhysicalProperties.Viscosity.Mixture_Properties import MixtureProper
 from Common.PhysicalProperties.CoolProp.Mix_Properties_CoolProp_HEOS import MixPropertiesCoolPropHEOS
 
 # Import energy model components
-from .Energy_Balance_HFM.Energy_Balance_HFM import EnergyBalanceHFM, area_da_celula_por_no
+from .Energy_Balance_HFM.Energy_Balance_HFM import EnergyBalanceHFM, cell_area_per_node
 from .Energy_Balance_HFM.Energy_Balance_Solver_HFM import EnergyBalanceSolverHFM
 from .Energy_Balance_HFM.U_Calculation import UCalculation
 
@@ -48,21 +48,21 @@ from .Energy_Balance_HFM.U_Calculation import UCalculation
 from .Simulator_Results_HFM import SimulatorResultsHFM
 from . import Simulation_Deadline as _deadline
 from .Simulation_Deadline import SimulationTimeout
-# SimulationNotConverged lives in falhas.py since 28-Nov-2026 (item 7), with RungNotConverged; re-exported here.
-from .falhas import SimulationNotConverged, RungNotConverged, PermeadoReverso
+# SimulationNotConverged lives in failures.py since 28-Nov-2026 (item 7), with RungNotConverged; re-exported here.
+from .failures import SimulationNotConverged, RungNotConverged, ReversePermeate
 
 # Four helpers that were @staticmethods of this class and did not touch self. They moved to their own modules in the
 # mechanical split of 10-Sep-2026, with unchanged bodies, and are re-exposed as class attributes below.
 from .warm_start import interpolate_warm_start
 from .dew_point import dew_stability
-from .convergence import classify_outer, passo_adaptativo
+from .convergence import classify_outer, adaptive_step
 from .pressure_drop import update_pressures
 from .fugacity import fugacities, get_fugacities
 from .thermo_cache import energy_bulk_props, thermo_reuse
 from .compositions import get_stream_compositions
 from .error_log import log_errored_candidate, write_errored_log
-from .hidraulica import perfis_hidraulicos
-from .portao import residuos_finais, violacoes
+from .hydraulics import hydraulic_profiles
+from .residual_gate import final_residuals, violations
 
 # Import Stream class (used for feed definition)
 from Common.Streams.Streams import Stream
@@ -84,16 +84,16 @@ class PressureDropInfeasible(SimulationNotConverged):
 
 
 
-def _le(v, nomes):
-    """Values of the candidate variables `nomes` (the locals of the former _run_impl). A variable that does not exist
+def _load(v, var_names):
+    """Values of the candidate variables `var_names` (the locals of the former _run_impl). A variable that does not exist
     yet comes out as None: the former code did not read it on that path (28-Nov-2026, item 11)."""
     d = v.__dict__
-    return tuple(d.get(n) for n in nomes)
+    return tuple(d.get(n) for n in var_names)
 
 
-def _guarda(v, loc, nomes):
-    """Store in `v` the variables `nomes` that the method defined (the others are left as they were)."""
-    for n in nomes:
+def _store(v, loc, var_names):
+    """Store in `v` the variables `var_names` that the method defined (the others are left as they were)."""
+    for n in var_names:
         if n in loc:
             setattr(v, n, loc[n])
 
@@ -132,7 +132,7 @@ class SimulatorRunHFM:
     GAS_CONSTANT_R: float = 8.31446261815324
     # Backward membrane flux below this fraction of the inlet flow is round-off and stays out of the energy balance
     # (01-Dec-2026, SS3em). The linear solves leave |M_i| ~ 1e-16 of the flow where a component is exhausted.
-    CONTRA_TOL_REL: float = 1e-10
+    COUNTER_TOL_REL: float = 1e-10
     # Inexact inner solve for Branch 2 (pressure drop only). There is no
     # independent tolerance for the inner mass-balance fixed point: everything
     # below is expressed as a MULTIPLE of `iteration_tolerance` (times the total
@@ -228,12 +228,12 @@ class SimulatorRunHFM:
         # NOT proven infeasible) instead of running indefinitely.
         self.time_budget_s = None
 
-        # Transport table of the scenario (Simulator_HFM.transporte), or None. When present, viscosity and
+        # Transport table of the scenario (Simulator_HFM.transport_properties), or None. When present, viscosity and
         # conductivity come from it everywhere in the simulator (pressure drop and UCalculation) instead of from two
         # different sources. None keeps the historical behaviour.
         self.transport_table = None
         # 16-Oct-2026: without a table and with U computed, the source of U when a component has no conductivity model
-        # in CoolProp (condutividade_parcial). Only U uses it.
+        # in CoolProp (partial_conductivity). Only U uses it.
         self.transport_fallback = None
 
         self.iteration_tolerance: float = 1e-8
@@ -256,35 +256,35 @@ class SimulatorRunHFM:
         self.mesh_ratio: float = 40.0
 
         # Axial scheme (Second-Order branch, 26-Oct-2026; proposal in docs/Proposta_Segunda_Ordem_Simulador_23out.docx,
-        # verification in docs/Verificacao_Ordem_Estabilidade_Certificacao_26out.docx, functions in segunda_ordem.py).
+        # verification in docs/Verificacao_Ordem_Estabilidade_Certificacao_26out.docx, functions in second_order.py).
         #   "upwind"        -> flux, pressure drop and energy at the OUTLET state of each stream (finite volumes with
         #                      one quadrature point; first order; L-stable).
-        #   "segunda_ordem" -> flux at the MEAN state of the volume (implicit midpoint), pressures in the P^2 form with
+        #   "second_order" -> flux at the MEAN state of the volume (implicit midpoint), pressures in the P^2 form with
         #                      the trapezoidal rule, energy at the mean state with the sealed end closed by its own
-        #                      energy balance (`fechamento_ponta`); second order. Valid in the four branches.
-        # Default "segunda_ordem" since 11-Nov-2026 (SS3dm). The article and the LMPD comparisons ask for "upwind".
-        self.esquema_axial: str = "segunda_ordem"
-        # Second order: equation for T_P[N] at the sealed end (03-Nov-2026, SS3dj). "balanco" = exact condition of the
+        #                      energy balance (`tip_closure`); second order. Valid in the four branches.
+        # Default "second_order" since 11-Nov-2026 (SS3dm). The article and the LMPD comparisons ask for "upwind".
+        self.axial_scheme: str = "second_order"
+        # Second order: equation for T_P[N] at the sealed end (03-Nov-2026, SS3dj). "balance" = exact condition of the
         # continuous model, J [h_P(T_P, P_P, y_tip) - h_M(T_R, P_R, y_tip)] = U (T_R - T_P) at node N, with the
         # composition of the local tip flux in ZPerm[N]; with no positive flux at the tip (dead zone) it falls back to
-        # extrapolation. "extrapolacao" = T_P[N] - 2 T_P[N-1] + T_P[N-2] = 0 and ZPerm[N] = ZPerm[N-1] (26-Oct), bit
+        # extrapolation. "extrapolation" = T_P[N] - 2 T_P[N-1] + T_P[N-2] = 0 and ZPerm[N] = ZPerm[N-1] (26-Oct), bit
         # for bit the previous code. No effect in upwind.
-        self.fechamento_ponta: str = "balanco"
-        # Second order: permeate composition of the last volume (17-Dec-2026, task 84, SS3fa). "ytip_ultimo" = mean of
+        self.tip_closure: str = "balance"
+        # Second order: permeate composition of the last volume (17-Dec-2026, task 84, SS3fa). "ytip_last" = mean of
         # the compositions of node N-1 and of the tip, (y[N-1] + y_tip)/2, with y_tip = J/sum J of the local flux,
-        # computed in every evaluation from the current retentate at node N (segunda_ordem.ytip_do_retentado);
-        # "media_vazoes" = mean of the flows of the two nodes, bit for bit the former code. Author's decision of 17-Dec: the default is
-        # "ytip_ultimo", and the option stays in the private repository to study the shape of the error (task 85).
-        # "meio_volume" (21-Dec-2026, task 102, SS3fj; default since then, author's decision for the master's thesis) =
+        # computed in every evaluation from the current retentate at node N (second_order.ytip_from_retentate);
+        # "mean_flows" = mean of the flows of the two nodes, bit for bit the former code. Author's decision of 17-Dec: the default is
+        # "ytip_last", and the option stays in the private repository to study the shape of the error (task 85).
+        # "half_volume" (21-Dec-2026, task 102, SS3fj; default since then, author's decision for the master's thesis) =
         # in every volume the mean of the compositions of its two nodes, with y[N] = y_tip.
-        self.composicao_ponta: str = "meio_volume"
+        self.tip_composition: str = "half_volume"
         # Second order: mean pressure of the volume in the driving force. "integral" = exact mean of P with P^2 linear
-        # in the volume (follows the pressure layer at the outlet of choked bores); "aritmetica" = (P_k-1 + P_k)/2.
-        self.media_P_axial: str = "integral"
+        # in the volume (follows the pressure layer at the outlet of choked bores); "arithmetic" = (P_k-1 + P_k)/2.
+        self.axial_mean_P: str = "integral"
         # Second order: volumes with h*lambda above this value fall back to implicit Euler (L-stable). None = off.
         # Off by default: in 48 extreme candidates the midpoint did not oscillate (verification of 26-Oct, 3.3), and
         # switching makes the outer-loop map non-smooth where a volume changes side. The march does not accept it.
-        self.corte_rigidez_axial = None
+        self.axial_stiffness_cutoff = None
 
         # Fugacity-coefficient (phi) refresh cadence in the outer loop. phi is a
         # weak coupling, so it is recomputed from CoolProp only every K calls; in
@@ -349,14 +349,14 @@ class SimulatorRunHFM:
             # State-dependent permeance (SS3fd): only in second order, where the flux of each volume is evaluated at
             # the mean state and Q enters per volume. The upwind path (Courant mesh, nodal Jacobians) takes a fixed
             # vector, so the combination is refused here, before the ladder, as a configuration error.
-            if getattr(self, "esquema_axial", "segunda_ordem") != "segunda_ordem":
+            if getattr(self, "axial_scheme", "second_order") != "second_order":
                 raise ValueError(
                     "state-dependent permeance (MembranePermeance model 'arrhenius' or 'saberi') is implemented only in "
-                    "the second-order axial scheme: set esquema_axial = 'segunda_ordem' or use a fixed permeance vector "
-                    f"(esquema_axial = {getattr(self, 'esquema_axial', None)!r})")
+                    "the second-order axial scheme: set axial_scheme = 'second_order' or use a fixed permeance vector "
+                    f"(axial_scheme = {getattr(self, 'axial_scheme', None)!r})")
             # model order <-> feed order, by NAME; the model keeps its own order
-            self._q_para_modelo = [feed_names.index(c) for c in names]
-            self._q_para_carga = [names.index(c) for c in feed_names]
+            self._q_to_model = [feed_names.index(c) for c in names]
+            self._q_to_feed = [names.index(c) for c in feed_names]
             return
         if names != feed_names:
             P = np.asarray(self.permeance, float)
@@ -437,13 +437,13 @@ class SimulatorRunHFM:
         #                   28-Nov-2026: with fugacity the frozen-flux residual is
         #                   linear and this rung solved the same system as the first
         #                   one (review of 24-Nov-2026, item 6, SS3ef).
-        # A rung whose solver fails raises RungNotConverged (falhas.py), which the
+        # A rung whose solver fails raises RungNotConverged (failures.py), which the
         # ladder treats like any non-convergence (item 7, SS3ef).
         # -----------------------------------------------------------------
-        def _marca(res, degrau):
+        def _tag(res, rung):
             """Record on the result which rung returned it (25-Nov-2026, SS3dy); Constraints_and_OF_HFM writes it to the
             run log. The last attempt below adds whether it came from a cold start and with phi at every pass."""
-            res.degrau = degrau
+            res.rung = rung
             return res
 
         solver_ladder = (
@@ -466,12 +466,12 @@ class SimulatorRunHFM:
                 self._prefer_marching = _flags["prefer_marching"]
                 self._force_least_squares = _flags["force_least_squares"]
                 try:
-                    return _marca(self._run_impl(), _name)
+                    return _tag(self._run_impl(), _name)
                 except PressureDropInfeasible as e:
                     results = SimulatorResultsHFM()
                     results.feasible = False
                     results.infeasible_reason = str(e)
-                    return _marca(results, _name)
+                    return _tag(results, _name)
                 except SimulationNotConverged as e:
                     last_exc = e
             raise last_exc
@@ -500,7 +500,7 @@ class SimulatorRunHFM:
                     # whole ladder is redone once from a cold start and with phi recomputed at every pass. A verdict
                     # comes only from a converged solution: feasible, a violated constraint, or PressureDropInfeasible
                     # read from the converged profile. A pressure clamp active on a non-converged iterate is not a
-                    # verdict (it used to give "escada esgotada", infeasible by pressure). If this attempt also fails,
+                    # verdict (it used to give "ladder exhausted", infeasible by pressure). If this attempt also fails,
                     # its exception reaches the containment below and the candidate is UNRESOLVED (errored). Nothing
                     # would change on a second pass without a warm start and with phi already at every pass, so then
                     # the attempt is skipped.
@@ -509,8 +509,8 @@ class SimulatorRunHFM:
                     self._warm_start = None
                     self.phi_refresh_every = 1
                     res = _run_ladder()
-                    res.retentativa_fria = _ws0 is not None
-                    res.phi_cada_passada = _phi0 > 1
+                    res.cold_retry = _ws0 is not None
+                    res.phi_every_pass = _phi0 > 1
                     return res
                 except Exception:
                     # The phi-refresh cadence (phi_refresh_every > 1) can destabilize
@@ -520,7 +520,7 @@ class SimulatorRunHFM:
                     if _phi0 > 1:
                         self.phi_refresh_every = 1
                         res = _run_ladder()
-                        res.phi_cada_passada = True
+                        res.phi_every_pass = True
                         return res
                     raise
             except SimulationTimeout:
@@ -564,52 +564,52 @@ class SimulatorRunHFM:
             self._prefer_marching = False
             self._force_least_squares = False
 
-    def _fugacidades_efetivas(self, fug_ret, fug_perm, FRetCell, FPermCell, PRetCell, PPermCell):
+    def _effective_fugacities(self, fug_ret, fug_perm, FRetCell, FPermCell, PRetCell, PPermCell):
         """Second order. Arrays shaped like the nodal fugacities, (NCells+1, nc), holding the fugacity of the MEAN
         state of each volume k at the positions the mass balance reads for volume k: retentate at [k], permeate at
         [k-1]. So J_k = Q A_k (f_R,mean - f_P,mean) comes out of the same code (residuals, linear solve, least
-        squares). Formula in `segunda_ordem.forca_motriz`; nodal phi from the `fugacities` cache. Units of the input
-        fugacities (Pa). Also sets self._n_rigidos (volumes switched to implicit Euler)."""
-        from .segunda_ordem import forca_motriz
-        dR, dP, _rig = forca_motriz(FRetCell, FPermCell, PRetCell, PPermCell, self._q_atual(), self.geometry.AREA_SEG,
+        squares). Formula in `second_order.driving_force`; nodal phi from the `fugacities` cache. Units of the input
+        fugacities (Pa). Also sets self._n_stiff (volumes switched to implicit Euler)."""
+        from .second_order import driving_force
+        dR, dP, _stiff = driving_force(FRetCell, FPermCell, PRetCell, PPermCell, self._q_current(), self.geometry.AREA_SEG,
                                     phiR=self._phi_ret, phiP=self._phi_perm,
-                                    modo_P=self.media_P_axial, corte_rigidez=self.corte_rigidez_axial,
-                                    ytip_ultimo=getattr(self, "_ytip", False),
-                                    meio_volume=getattr(self, "_meio", False))
+                                    mode_P=self.axial_mean_P, stiffness_cutoff=self.axial_stiffness_cutoff,
+                                    ytip_last=getattr(self, "_ytip", False),
+                                    half_volume=getattr(self, "_half", False))
         ef_ret = np.array(fug_ret, dtype=float, copy=True)
         ef_perm = np.array(fug_perm, dtype=float, copy=True)
         ef_ret[1:] = dR
         ef_perm[:-1] = dP
-        self._n_rigidos = 0 if _rig is None else int(_rig.sum())
+        self._n_stiff = 0 if _stiff is None else int(_stiff.sum())
         return ef_ret, ef_perm
 
-    def _configura_segunda_ordem(self, module, com_phi):
+    def _configure_second_order(self, module, with_phi):
         """Hand the second-order scheme to the mass module (both module types accept the same attributes)."""
-        module.segunda_ordem = True
-        module.media_P = self.media_P_axial
-        module.corte_rigidez = self.corte_rigidez_axial
-        module.ytip_ultimo = getattr(self, "_ytip", False)
-        module.meio_volume = getattr(self, "_meio", False)
-        if com_phi:
-            module.phi_nos = (np.asarray(self._phi_ret, dtype=float), np.asarray(self._phi_perm, dtype=float))
+        module.second_order = True
+        module.mean_P_rule = self.axial_mean_P
+        module.stiffness_cutoff = self.axial_stiffness_cutoff
+        module.ytip_last = getattr(self, "_ytip", False)
+        module.half_volume = getattr(self, "_half", False)
+        if with_phi:
+            module.phi_nodes = (np.asarray(self._phi_ret, dtype=float), np.asarray(self._phi_perm, dtype=float))
 
     # ---------------------------------------------------------
     # State-dependent permeance (17-Dec-2026, task 80, SIMULATOR_CHANGELOG SS3fd)
     # ---------------------------------------------------------
-    def _q_variavel(self) -> bool:
+    def _q_variable(self) -> bool:
         """True when the membrane permeance depends on the state (MembranePermeance model 'arrhenius' or 'saberi')."""
         return getattr(self, "_permeance_model", None) is not None
 
-    def _q_atual(self):
+    def _q_current(self):
         """Permeance in use: the fixed vector (nc,) or, with a state-dependent membrane, the current profile (N+1, nc) of
-        this attempt (volumes, then the sealed end; see `segunda_ordem.q_volume`)."""
-        return self._Q_vol if self._q_variavel() else self.permeance
+        this attempt (volumes, then the sealed end; see `second_order.q_volume`)."""
+        return self._Q_vol if self._q_variable() else self.permeance
 
-    def _phi_retentado_q(self, components, ZR, PR, TR):
+    def _phi_retentate_q(self, components, ZR, PR, TR):
         """Retentate fugacity coefficients at the nodes (N+1, nc) from a HEOS flash of their own, for the Saberi permeance
         when the pass has no phi (partial pressures, or before the first fugacity pass). Author's decision of
         17-Dec-2026 (D8.2): the fugacity of Q is HEOS (Rafael fitted with Peng-Robinson; that is a later task). phi
-        outside [1e-6, 1e3] or not finite is replaced by 1, as `fugacity._sanear_phi` does without a previous phi."""
+        outside [1e-6, 1e3] or not finite is replaced by 1, as `fugacity._sanitize_phi` does without a previous phi."""
         PR = np.asarray(PR, dtype=float)
         obj = getattr(self, "_prop_q_cache", None)
         if obj is None or obj.NStates != len(PR) or list(obj.components) != list(components):
@@ -624,20 +624,20 @@ class SimulatorRunHFM:
         mau = (~np.isfinite(phi)) | (phi < 1e-6) | (phi > 1e3)
         return np.where(mau, 1.0, phi)
 
-    def _permeancia_volumes(self, components, FRet, FPerm, PRet, T):
+    def _permeance_volumes(self, components, FRet, FPerm, PRet, T):
         """State-dependent permeance profile, (N+1, nc) in the feed order [mol/(m2 s Pa)]: rows 0..N-1 the volumes, row N
         the sealed end (state of node N: T_R[N], f_N,i = phiR_N,i xR_N,i PR_N), where the local tip flux is evaluated.
 
         This is the single place where the state of Q is chosen (author's decisions D6 and D7, 17-Dec-2026): the MEAN
         state of each volume, on the RETENTATE side,
             T_k = (T_R[k-1] + T_R[k]) / 2,     f_k,i = phiR_k,i * xR_k,i * PR_k,
-        with xR_k the composition of the mean flows (`composicoes_medias`), PR_k the mean pressure of the driving force
-        (`media_pressao`, mode `media_P_axial`) and phiR_k the mean of the nodal phi, the same means as the driving
-        force (`coeficientes_medios`). phi of the pass when use_fugacity is on, otherwise a retentate HEOS flash of its
-        own (`_phi_retentado_q`); Arrhenius alone needs no fugacity. Saberi uses the retentate fugacity as in Rafael
+        with xR_k the composition of the mean flows (`mean_compositions`), PR_k the mean pressure of the driving force
+        (`mean_pressure`, mode `axial_mean_P`) and phiR_k the mean of the nodal phi, the same means as the driving
+        force (`mean_coefficients`). phi of the pass when use_fugacity is on, otherwise a retentate HEOS flash of its
+        own (`_phi_retentate_q`); Arrhenius alone needs no fugacity. Saberi uses the retentate fugacity as in Rafael
         Cypriano (2023), Eqs. 3.41-3.42. Raises ValueError when the model returns a non-finite or negative permeance."""
-        from .segunda_ordem import composicoes_medias, media_pressao
-        modelo = self._permeance_model
+        from .second_order import mean_compositions, mean_pressure
+        model_name = self._permeance_model
         FRet = np.asarray(FRet, dtype=float)
         PRet = np.asarray(PRet, dtype=float)
         N = FRet.shape[0] - 1
@@ -645,43 +645,43 @@ class SimulatorRunHFM:
         # volumes at the mean state, then the sealed end at node N (author's decision of 17-Dec-2026)
         T_vol = np.append(0.5 * (TR[:-1] + TR[1:]), TR[-1])
         f_vol = None
-        if modelo.model == "saberi":
-            # nodal retentate composition as the tip closure reads it (`_ponta_fechada`: ZRet[N])
+        if model_name.model == "saberi":
+            # nodal retentate composition as the tip closure reads it (`_sealed_tip`: ZRet[N])
             _, _, ZR, _ = self._get_stream_compositions(FRet, np.asarray(FPerm, dtype=float))
             phiR = getattr(self, "_phi_ret", None) if self.use_fugacity else None
             if phiR is None or np.shape(phiR) != FRet.shape:
-                phiR = self._phi_retentado_q(components, ZR, PRet, TR)
+                phiR = self._phi_retentate_q(components, ZR, PRet, TR)
             phiR = np.asarray(phiR, dtype=float)
-            xRm = composicoes_medias(FRet, np.zeros_like(FRet))[0]
-            PRm = media_pressao(PRet[:-1], PRet[1:], self.media_P_axial)
+            xRm = mean_compositions(FRet, np.zeros_like(FRet))[0]
+            PRm = mean_pressure(PRet[:-1], PRet[1:], self.axial_mean_P)
             f_vol = np.vstack([0.5 * (phiR[:-1] + phiR[1:]) * PRm[:, None] * xRm,
                                (phiR[-1] * np.asarray(ZR, dtype=float)[-1] * PRet[-1])[None, :]])
-            f_vol = np.maximum(f_vol, 0.0)[:, self._q_para_modelo]
-        Q = np.asarray(modelo.calculate_permeance(temperature=T_vol, fugacity=f_vol), dtype=float)
+            f_vol = np.maximum(f_vol, 0.0)[:, self._q_to_model]
+        Q = np.asarray(model_name.calculate_permeance(temperature=T_vol, fugacity=f_vol), dtype=float)
         if Q.shape != (N + 1, len(components)):
             raise ValueError(f"state-dependent permeance returned shape {Q.shape}, expected {(N + 1, len(components))}")
-        Q = Q[:, self._q_para_carga]
+        Q = Q[:, self._q_to_feed]
         if not (np.all(np.isfinite(Q)) and np.all(Q >= 0.0)):
             raise ValueError("state-dependent permeance is not finite and non-negative at the current state")
         return Q
 
-    def _atualiza_q(self, v, FRet, FPerm, PRet, T):
+    def _update_q(self, v, FRet, FPerm, PRet, T):
         """New permeance profile from the state given; stores it in v.Permeance and self._Q_vol and returns the change
         max_k,i |Q_new - Q_old| / max(|Q_old|, 1e-30), the criterion of the oficial implementation (Sabrina, 830abdf)."""
-        Q_novo = self._permeancia_volumes(v.components, FRet, FPerm, PRet, T)
-        Q_ant = np.asarray(v.Permeance, dtype=float)
-        err = float(np.max(np.abs(Q_novo - Q_ant) / np.maximum(np.abs(Q_ant), 1e-30)))
-        v.Permeance = Q_novo
-        self._Q_vol = Q_novo
+        Q_new = self._permeance_volumes(v.components, FRet, FPerm, PRet, T)
+        Q_old = np.asarray(v.Permeance, dtype=float)
+        err = float(np.max(np.abs(Q_new - Q_old) / np.maximum(np.abs(Q_old), 1e-30)))
+        v.Permeance = Q_new
+        self._Q_vol = Q_new
         return err
 
-    def _erro_q(self, v, FRet, FPerm, PRet, T):
-        """Same change as `_atualiza_q`, without storing: consistency of Q with a state."""
-        Q_novo = self._permeancia_volumes(v.components, FRet, FPerm, PRet, T)
-        Q_ant = np.asarray(v.Permeance, dtype=float)
-        return float(np.max(np.abs(Q_novo - Q_ant) / np.maximum(np.abs(Q_ant), 1e-30)))
+    def _q_error(self, v, FRet, FPerm, PRet, T):
+        """Same change as `_update_q`, without storing: consistency of Q with a state."""
+        Q_new = self._permeance_volumes(v.components, FRet, FPerm, PRet, T)
+        Q_old = np.asarray(v.Permeance, dtype=float)
+        return float(np.max(np.abs(Q_new - Q_old) / np.maximum(np.abs(Q_old), 1e-30)))
 
-    def _ramo_permeancia(self, v):
+    def _permeance_branch(self, v):
         """Branch 4 with a state-dependent permeance (partial pressures, no pressure drop; SS3fd). With a fixed Q this
         configuration has no outer loop: the initial balance is the simulation. Here Q depends on the state, so a fixed
         point: Q from the current state, mass balance solved with Q frozen (same module and solver ladder as the initial
@@ -698,7 +698,7 @@ class SimulatorRunHFM:
         solver = info = None
         for _it in range(self.max_num_iterations):
             _deadline.check()   # per-candidate wall-clock budget
-            err_q = self._atualiza_q(v, FR, FP, v.PRetCell_fin, v.T_guess)
+            err_q = self._update_q(v, FR, FP, v.PRetCell_fin, v.T_guess)
             module.Permeance = v.Permeance
             x0 = module.initial_guess(FR, FP)
             solver = MassBalanceSolverHFM(module)
@@ -716,52 +716,52 @@ class SimulatorRunHFM:
             _lab, _st = self._classify_outer(_hist)
             self._outer_diag = {"branch": 4, "exit": _lab, **_st}
             raise SimulationNotConverged(
-                f"Branch 4 (variable permeance) não convergiu [{_lab}]: erro fluxo={err_f:.3e}, erro Q={err_q:.3e} "
-                f">= tol={self.iteration_tolerance:.3e} após {self.max_num_iterations} iterações.")
+                f"Branch 4 (variable permeance) did not converge [{_lab}]: flux error={err_f:.3e}, Q error={err_q:.3e} "
+                f">= tol={self.iteration_tolerance:.3e} after {self.max_num_iterations} iterations.")
         v.FRetCell_fin = v.FRetCell_guess = FR
         v.FPermCell_fin = v.FPermCell_guess = FP
         v.info = info
         v.solver = solver
 
-    def _ponta_fechada(self, components, ZRet, PRet, PPerm, T_guess, NCells, Permeance):
+    def _sealed_tip(self, components, ZRet, PRet, PPerm, T_guess, NCells, Permeance):
         """Local permeate composition and flux at the sealed end (node N), for the tip energy balance (second order,
-        FECHAMENTO_PONTA = 'balanco'; 03-Nov-2026, SS3dj).
+        TIP_CLOSURE = 'balance'; 03-Nov-2026, SS3dj).
 
         fR = phi_R[N] x_R[N] P_R[N] [Pa], with the retentate phi of the last fixed point, the same as the mass balance.
         phi_P at the tip composition, from a CoolProp state of its own at T_P[N] of the guess and P_P[N] (inside the
         composition fixed point). Without fugacity (partial pressures), phi = 1, as in the mass balance. Returns the
-        dict of `segunda_ordem.composicao_ponta` (y, J, S, it), or None when there is no positive flux at the tip."""
-        from .segunda_ordem import composicao_ponta, q_ponta
+        dict of `second_order.tip_composition` (y, J, S, it), or None when there is no positive flux at the tip."""
+        from .second_order import tip_composition, q_tip
         N = int(NCells)
-        Q = np.asarray(q_ponta(Permeance), dtype=float)
+        Q = np.asarray(q_tip(Permeance), dtype=float)
         xR = np.asarray(ZRet[N], dtype=float)
         PR, PP = float(PRet[N]), float(PPerm[N])
-        com_phi = bool(self.use_fugacity) and getattr(self, "_phi_ret", None) is not None
-        phiR = np.asarray(self._phi_ret[N], dtype=float) if com_phi else np.ones(len(Q))
+        with_phi = bool(self.use_fugacity) and getattr(self, "_phi_ret", None) is not None
+        phiR = np.asarray(self._phi_ret[N], dtype=float) if with_phi else np.ones(len(Q))
         fR = phiR * xR * PR
-        if not com_phi:
-            return composicao_ponta(Q, fR, PP)
+        if not with_phi:
+            return tip_composition(Q, fR, PP)
         TP = float(T_guess[-1])
         phiP0 = np.asarray(self._phi_perm[N], dtype=float) if getattr(self, "_phi_perm", None) is not None else None
 
         def phi_de_y(y):
             """Permeate fugacity coefficients at the tip composition y, (nc,), at P_P[N] and T_P[N]."""
-            obj = getattr(self, "_prop_ponta_cache", None)
+            obj = getattr(self, "_prop_tip_cache", None)
             if obj is None or list(obj.components) != list(components):
                 obj = MixPropertiesCoolPropHEOS(components=components, P=[PP], T=[TP], Z=[y],
                                                 force_gas_phase=True, eos=self.eospackage)
-                self._prop_ponta_cache = obj
+                self._prop_tip_cache = obj
             else:
                 obj.set_conditions(P=[PP], T=[TP], Z=[y])
             obj.update_all()
             phi = np.asarray(obj.props[0]["components"]["fugacity_coefficient"], dtype=float)
-            # same range as fugacity._sanear_phi; outside it, the starting phi (or 1)
+            # same range as fugacity._sanitize_phi; outside it, the starting phi (or 1)
             mau = (~np.isfinite(phi)) | (phi < 1e-6) | (phi > 1e3)
             if mau.any():
                 phi = np.where(mau, phiP0 if phiP0 is not None else 1.0, phi)
             return phi
 
-        return composicao_ponta(Q, fR, PP, phiP=phiP0, phiP_de_y=phi_de_y)
+        return tip_composition(Q, fR, PP, phiP=phiP0, phiP_de_y=phi_de_y)
 
     def _run_impl(self) -> SimulatorResultsHFM:
         """
@@ -772,8 +772,8 @@ class SimulatorRunHFM:
         # the same text. The candidate variables, formerly locals, live in `v`; each method states in its docstring
         # what it reads and writes. Golden master and every branch bit for bit (tools/revisao_codigo_24nov/).
         v = SimpleNamespace()
-        self._prepara(v)
-        self._chute_inicial(v)
+        self._prepare(v)
+        self._initial_guess(v)
 
         # ---------------------------------------------------------
         # 3. OUTER LOOP: Mass and Energy Balance Coupling
@@ -785,7 +785,7 @@ class SimulatorRunHFM:
         error_prev = np.inf
         # Error trajectory of whichever outer branch runs. Fed to
         # _classify_outer so a non-converged candidate reports HOW it failed
-        # (oscillating / stalled / descending) instead of just "não convergiu".
+        # (oscillating / stalled / descending) instead of just "did not converge".
         _hist = []
         self._outer_diag = None
 
@@ -793,7 +793,7 @@ class SimulatorRunHFM:
         # see ENERGY_ALPHA_INIT for the measurements behind that choice.
         alpha_energy = self.ENERGY_ALPHA_INIT
         error_prev_energy = np.inf
-        _guarda(v, locals(), ('_hist', 'alpha', 'alpha_energy', 'alpha_max', 'alpha_min', 'error_prev', 'error_prev_energy',))
+        _store(v, locals(), ('_hist', 'alpha', 'alpha_energy', 'alpha_max', 'alpha_min', 'error_prev', 'error_prev_energy',))
 
         for itermain in range(self.max_num_iterations):
             _deadline.check()   # per-candidate wall-clock budget
@@ -804,31 +804,31 @@ class SimulatorRunHFM:
             # Branches 1 (fugacity) and 3 (fugacity + pressure drop) share one loop; branch 3 only adds the pressure
             # update at the start of each pass. Unified on 14-Nov-2026 (SS3dq), bit for bit.
             if self.use_fugacity:
-                self._ramos_fugacidade(v)
+                self._fugacity_branches(v)
 
             # -----------------------------------------------------
             # BRANCH 2: Pressure Drop ONLY
             # -----------------------------------------------------
             elif self.pressure_drop and not self.use_fugacity:
-                self._ramo_queda_de_pressao(v)
+                self._pressure_drop_branch(v)
 
             # BRANCH 4 with a state-dependent permeance (SS3fd): fixed point on Q; with a fixed Q nothing runs here
-            elif self._q_variavel():
-                self._ramo_permeancia(v)
+            elif self._q_variable():
+                self._permeance_branch(v)
 
             # end of the mass pass (common to all branches)
-            self._passada_massa(v)
+            self._mass_pass(v)
 
             # ---------------------------------------------------------
             # 5. ENERGY MODEL
             # ---------------------------------------------------------
             if self.energy:
-                if self._passada_energia(v):
-                    if not self._q_variavel():
+                if self._energy_pass(v):
+                    if not self._q_variable():
                         break
                     # State-dependent Q (SS3fd): the temperature has settled, but Q must also agree with the new
                     # temperature; otherwise one more pass, whose branch re-evaluates Q there.
-                    _err_qe = self._erro_q(v, v.FRetCell_fin, v.FPermCell_fin, v.PRetCell_fin, v.T_guess)
+                    _err_qe = self._q_error(v, v.FRetCell_fin, v.FPermCell_fin, v.PRetCell_fin, v.T_guess)
                     if isinstance(self._outer_diag, dict):
                         self._outer_diag["energy_permeance_error"] = _err_qe
                     if _err_qe < self.iteration_tolerance:
@@ -837,28 +837,28 @@ class SimulatorRunHFM:
                 break
         else:
             raise SimulationNotConverged(
-                f"Acoplamento energia<->massa não convergiu: |dT|={v.error:.3e} K "
-                f">= tol={self.ENERGY_CONVERGENCE_TOL:.3e} após {self.max_num_iterations} iterações."
+                f"Energy-mass coupling did not converge: |dT|={v.error:.3e} K "
+                f">= tol={self.ENERGY_CONVERGENCE_TOL:.3e} after {self.max_num_iterations} iterations."
             )
 
         # Consistency of the final Q with the final state. Since SS3ff (author, 17-Dec-2026) it is a measure of the final
-        # gate ('permeancia' in portao.LIMITES): above its limit the candidate did not converge (next rung, last attempt,
+        # gate ('permeance_profile' in residual_gate.LIMITS): above its limit the candidate did not converge (next rung, last attempt,
         # UNRESOLVED), never infeasible. Until then it was only reported (SS3fd).
-        self._erro_q_final = None
-        if self._q_variavel():
-            self._erro_q_final = self._erro_q(v, v.FRetCell_fin, v.FPermCell_fin, v.PRetCell_fin, v.T_guess)
+        self._q_error_final = None
+        if self._q_variable():
+            self._q_error_final = self._q_error(v, v.FRetCell_fin, v.FPermCell_fin, v.PRetCell_fin, v.T_guess)
             if isinstance(self._outer_diag, dict):
-                self._outer_diag["final_permeance_error"] = self._erro_q_final
-        self._portao_final(v)
-        self._orvalho(v)
-        return self._hidraulica_e_chute_quente(v)
+                self._outer_diag["final_permeance_error"] = self._q_error_final
+        self._final_gate(v)
+        self._dew(v)
+        return self._hydraulics_and_warm_guess(v)
 
-    def _prepara(self, v):
+    def _prepare(self, v):
         """Sections 1 and 1b of the former _run_impl: properties, feed, axial scheme and mesh. Raises RuntimeError without a
         feed and ValueError for an unknown scheme or tip closure.
 
         Reads from v: nothing.
-        Writes to v: FFeed, NCells, PFeed, PPerm, Permeance, R, TFeed, _ponta, _ponta_balanco, _seg, components, feed,
+        Writes to v: FFeed, NCells, PFeed, PPerm, Permeance, R, TFeed, _tip, _tip_balance, _seg, components, feed,
         n_comp, props."""
         # ---------------------------------------------------------
         # 1. Setup Properties & Initial Conditions
@@ -880,7 +880,7 @@ class SimulatorRunHFM:
         self._Z_ret_last = None
         self._Z_perm_last = None
         # State of the previous attempt that must not leak into this one (30-Nov-2026, Fase 3 of the general review,
-        # SS3el): `_phi_perm` was kept while `_phi_ret` was reset, and `_sanear_phi` falls back to it; `_march_exit`
+        # SS3el): `_phi_perm` was kept while `_phi_ret` was reset, and `_sanitize_phi` falls back to it; `_march_exit`
         # reported the march of an earlier rung; and a `_pressure_violated` left True by an earlier rung could turn an
         # exhausted ladder into "infeasible by pressure" even when the last rung failed before any pressure update.
         self._phi_perm = None
@@ -917,23 +917,23 @@ class SimulatorRunHFM:
         # inlet, ~3-4x fewer cells at equal accuracy for low-stage-cut candidates,
         # see mesh_study/).
         N_partitions_min = NCells
-        _esq = getattr(self, "esquema_axial", "segunda_ordem")
-        if _esq not in ("upwind", "segunda_ordem"):
-            raise ValueError(f"esquema_axial desconhecido: {_esq!r} (use 'upwind' ou 'segunda_ordem')")
-        _seg = _esq == "segunda_ordem"
-        _fech = getattr(self, "fechamento_ponta", "balanco")
-        if _seg and _fech not in ("balanco", "extrapolacao"):
-            raise ValueError(f"fechamento_ponta desconhecido: {_fech!r} (use 'balanco' ou 'extrapolacao')")
-        _ponta_balanco = _seg and _fech == "balanco"
-        _comp_ponta = getattr(self, "composicao_ponta", "meio_volume")
-        if _seg and _comp_ponta not in ("meio_volume", "ytip_ultimo", "media_vazoes"):
-            raise ValueError(f"composicao_ponta desconhecida: {_comp_ponta!r} "
-                             "(use 'meio_volume', 'ytip_ultimo' ou 'media_vazoes')")
-        self._ytip = _seg and _comp_ponta in ("ytip_ultimo", "meio_volume")
-        self._meio = _seg and _comp_ponta == "meio_volume"
-        _ponta = None
-        self._ponta_recuos = 0
-        self._n_rigidos = 0
+        _scheme = getattr(self, "axial_scheme", "second_order")
+        if _scheme not in ("upwind", "second_order"):
+            raise ValueError(f"unknown axial_scheme: {_scheme!r} (use 'upwind' or 'second_order')")
+        _seg = _scheme == "second_order"
+        _closure = getattr(self, "tip_closure", "balance")
+        if _seg and _closure not in ("balance", "extrapolation"):
+            raise ValueError(f"unknown tip_closure: {_closure!r} (use 'balance' or 'extrapolation')")
+        _tip_balance = _seg and _closure == "balance"
+        _tip_comp = getattr(self, "tip_composition", "half_volume")
+        if _seg and _tip_comp not in ("half_volume", "ytip_last", "mean_flows"):
+            raise ValueError(f"unknown tip_composition: {_tip_comp!r} "
+                             "(use 'half_volume', 'ytip_last' or 'mean_flows')")
+        self._ytip = _seg and _tip_comp in ("ytip_last", "half_volume")
+        self._half = _seg and _tip_comp == "half_volume"
+        _tip = None
+        self._tip_fallbacks = 0
+        self._n_stiff = 0
         # Second order (11-Nov-2026, SS3dm): the number of volumes is N_Partitions, without the local depletion
         # criterion. That criterion contained the first-order error of upwind; over the 116,531 candidates of the six
         # runs of 06-Nov it never asked for more than 20 volumes (tools/tolerancias_lote_11nov/conta_courant.txt).
@@ -966,28 +966,28 @@ class SimulatorRunHFM:
         if _cs is not None or NCells != self.geometry.NCells:
             self.geometry = self._rebuild_geometry(NCells, _cs)
         self._N_adapt = NCells
-        if self._q_variavel():
+        if self._q_variable():
             # State-dependent permeance (SS3fd): first profile at the feed state on the whole module (T_feed, the feed
             # composition and pressure); the outer loop then evaluates it at the mean state of each volume.
             self._Q_vol = None
             v.components = components
             v.Permeance = np.zeros((NCells + 1, n_comp))
-            Permeance = self._permeancia_volumes(components, np.tile(FFeed, (NCells + 1, 1)),
+            Permeance = self._permeance_volumes(components, np.tile(FFeed, (NCells + 1, 1)),
                                                  np.zeros((NCells + 1, n_comp)), np.full(NCells + 1, float(PFeed)),
                                                  np.full(2 * (NCells + 1), float(TFeed)))
             self._Q_vol = Permeance
-        _guarda(v, locals(), (
-            'FFeed', 'NCells', 'PFeed', 'PPerm', 'Permeance', 'R', 'TFeed', '_ponta', '_ponta_balanco', '_seg', 'components',
+        _store(v, locals(), (
+            'FFeed', 'NCells', 'PFeed', 'PPerm', 'Permeance', 'R', 'TFeed', '_tip', '_tip_balance', '_seg', 'components',
             'feed', 'n_comp', 'props',
         ))
 
-    def _chute_inicial(self, v):
+    def _initial_guess(self, v):
         """Section 2 of the former _run_impl: warm or cold guess, initial mass balance, initial temperatures.
 
         Reads from v: FFeed, NCells, PFeed, PPerm, Permeance, R, TFeed, _seg, n_comp, props.
         Writes to v: FPermCell_fin, FPermCell_guess, FRetCell_fin, FRetCell_guess, FugacityPerm, FugacityRet,
         PPermCell_fin, PPermCell_guess, PRetCell_fin, PRetCell_guess, T_guess, info, module, solver, x0."""
-        (FFeed, NCells, PFeed, PPerm, Permeance, R, TFeed, _seg, n_comp, props,) = _le(v, (
+        (FFeed, NCells, PFeed, PPerm, Permeance, R, TFeed, _seg, n_comp, props,) = _load(v, (
             'FFeed', 'NCells', 'PFeed', 'PPerm', 'Permeance', 'R', 'TFeed', '_seg', 'n_comp', 'props',
         ))
 
@@ -1025,7 +1025,7 @@ class SimulatorRunHFM:
         module.force_least_squares = getattr(self, "_force_least_squares", False)
         if _seg:
             # partial pressures (mass-only and branch 2, and the initial guess of branches 1 and 3)
-            self._configura_segunda_ordem(module, com_phi=False)
+            self._configure_second_order(module, with_phi=False)
 
         # Mass-balance tolerances all derive from `iteration_tolerance` -- it is
         # the one convergence knob for the mass side (energy has its own,
@@ -1106,30 +1106,30 @@ class SimulatorRunHFM:
             FPermCell_fin = FPermCell_guess
             PRetCell_fin = PRetCell_guess
             PPermCell_fin = PPermCell_guess
-        _guarda(v, locals(), (
+        _store(v, locals(), (
             'FPermCell_fin', 'FPermCell_guess', 'FRetCell_fin', 'FRetCell_guess', 'FugacityPerm', 'FugacityRet',
             'PPermCell_fin', 'PPermCell_guess', 'PRetCell_fin', 'PRetCell_guess', 'T_guess', 'info', 'module', 'solver', 'x0',
         ))
 
-    def _ramos_fugacidade(self, v):
+    def _fugacity_branches(self, v):
         """Branches 1 and 3 of the outer loop (fugacity, with or without pressure drop): fixed point on the fugacities with
         the mass balance solved at frozen fugacity. Raises SimulationNotConverged after max_num_iterations passes.
 
         Reads from v: FFeed, FPermCell_guess, FRetCell_guess, NCells, PFeed, PPerm, PPermCell_guess, PRetCell_guess, Permeance,
-        R, T_guess, _fug_nos, _hist, _seg, alpha, alpha_max, alpha_min, components, error_fugacity, error_prev, n_comp,
+        R, T_guess, _fug_nodes, _hist, _seg, alpha, alpha_max, alpha_min, components, error_fugacity, error_prev, n_comp,
         props.
         Writes to v: FPerm, FPermCell_fin, FPermCell_guess, FRet, FRetCell_fin, FRetCell_guess, FugacityPerm, FugacityRet,
-        PPermCell_fin, PPermCell_guess, PRetCell_fin, PRetCell_guess, ZPerm, ZRet, _fug_nos, _lab, _st, alpha,
+        PPermCell_fin, PPermCell_guess, PRetCell_fin, PRetCell_guess, ZPerm, ZRet, _fug_nodes, _lab, _st, alpha,
         error_fugacity, error_prev, info, module, solver, x0."""
         (FFeed, FPermCell_guess, FRetCell_guess, NCells, PFeed, PPerm, PPermCell_guess, PRetCell_guess, Permeance, R,
-         T_guess, _fug_nos, _hist, _seg, alpha, alpha_max, alpha_min, components, error_fugacity, error_prev, n_comp,
-         props,) = _le(v, (
+         T_guess, _fug_nodes, _hist, _seg, alpha, alpha_max, alpha_min, components, error_fugacity, error_prev, n_comp,
+         props,) = _load(v, (
             'FFeed', 'FPermCell_guess', 'FRetCell_guess', 'NCells', 'PFeed', 'PPerm', 'PPermCell_guess', 'PRetCell_guess',
-            'Permeance', 'R', 'T_guess', '_fug_nos', '_hist', '_seg', 'alpha', 'alpha_max', 'alpha_min', 'components',
+            'Permeance', 'R', 'T_guess', '_fug_nodes', '_hist', '_seg', 'alpha', 'alpha_max', 'alpha_min', 'components',
             'error_fugacity', 'error_prev', 'n_comp', 'props',
         ))
-        _ramo = 3 if self.pressure_drop else 1
-        _nome_ramo = 'fugacity + pressure drop' if self.pressure_drop else 'fugacity'
+        _branch = 3 if self.pressure_drop else 1
+        _branch_name = 'fugacity + pressure drop' if self.pressure_drop else 'fugacity'
         for iter_fugacity in range(self.max_num_iterations):
             _deadline.check()   # per-candidate wall-clock budget
             FRet, FPerm, ZRet, ZPerm = self._get_stream_compositions(FRetCell_guess, FPermCell_guess)
@@ -1159,13 +1159,13 @@ class SimulatorRunHFM:
             fug_ret_array, fug_perm_array = self._fugacities(components, PRetCell_guess, PPermCell_guess,
                                                                  T_guess, ZRet, ZPerm, NCells)
             _err_q = 0.0
-            if self._q_variavel():
+            if self._q_variable():
                 # State-dependent Q (SS3fd) at the state of this pass, with its phi, before the mean-state fugacities
-                _err_q = self._atualiza_q(v, FRetCell_guess, FPermCell_guess, PRetCell_guess, T_guess)
+                _err_q = self._update_q(v, FRetCell_guess, FPermCell_guess, PRetCell_guess, T_guess)
                 Permeance = v.Permeance
             if _seg:
-                _fug_nos = (fug_ret_array, fug_perm_array)
-                fug_ret_array, fug_perm_array = self._fugacidades_efetivas(
+                _fug_nodes = (fug_ret_array, fug_perm_array)
+                fug_ret_array, fug_perm_array = self._effective_fugacities(
                     fug_ret_array, fug_perm_array, FRetCell_guess, FPermCell_guess, PRetCell_guess, PPermCell_guess)
 
             module = MassBalanceWithFugacityHFM(
@@ -1178,7 +1178,7 @@ class SimulatorRunHFM:
             module.prefer_marching = getattr(self, "_prefer_marching", False)
             module.force_least_squares = getattr(self, "_force_least_squares", False)
             if _seg:
-                self._configura_segunda_ordem(module, com_phi=True)
+                self._configure_second_order(module, with_phi=True)
             # `march_tol` must be set on every fugacity module, which is built here inside the outer loop; before
             # SS3bl it was set once on the initial mass module and the march fell back to its standalone 1e-11.
             module.march_tol = self.MARCH_TOL_FRACTION * self.iteration_tolerance
@@ -1199,8 +1199,8 @@ class SimulatorRunHFM:
                 np.max(np.abs(FPermCell_guess[:-1, :] - FPermCell_fin[:-1, :]))
             )
 
-            # Adaptive damping: faster when the error falls, slower when it rises (convergence.passo_adaptativo)
-            alpha = passo_adaptativo(alpha, error_fugacity, error_prev, alpha_min, alpha_max)
+            # Adaptive damping: faster when the error falls, slower when it rises (convergence.adaptive_step)
+            alpha = adaptive_step(alpha, error_fugacity, error_prev, alpha_min, alpha_max)
 
             error_prev = error_fugacity
 
@@ -1216,7 +1216,7 @@ class SimulatorRunHFM:
             FugacityPerm = module.last_FugacityPerm
             if _seg:
                 # per-node report; the linear solve returns the mean-state values at the volume positions
-                FugacityRet, FugacityPerm = _fug_nos
+                FugacityRet, FugacityPerm = _fug_nodes
             PRetCell_fin = PRetCell_guess.copy()
             PPermCell_fin = PPermCell_guess.copy()
 
@@ -1226,26 +1226,26 @@ class SimulatorRunHFM:
             # With a state-dependent membrane Q must have settled too (SS3fd); with a fixed Q, _err_q = 0.
             if error_fugacity < self.iteration_tolerance and (
                     not self.pressure_drop or _dP_rel < self.iteration_tolerance) and _err_q < self.iteration_tolerance:
-                self._outer_diag = {"branch": _ramo, "exit": "converged",
+                self._outer_diag = {"branch": _branch, "exit": "converged",
                                     "iters": len(_hist)}
-                if self._q_variavel():
+                if self._q_variable():
                     self._outer_diag["permeance_error"] = _err_q
                 break
         else:
             _lab, _st = self._classify_outer(_hist)
-            self._outer_diag = {"branch": _ramo, "exit": _lab, **_st}
+            self._outer_diag = {"branch": _branch, "exit": _lab, **_st}
             raise SimulationNotConverged(
-                f"Branch {_ramo} ({_nome_ramo}) não convergiu [{_lab}]: "
-                f"erro={error_fugacity:.3e} >= tol={self.iteration_tolerance:.3e} "
-                f"após {self.max_num_iterations} iterações."
+                f"Branch {_branch} ({_branch_name}) did not converge [{_lab}]: "
+                f"error={error_fugacity:.3e} >= tol={self.iteration_tolerance:.3e} "
+                f"after {self.max_num_iterations} iterations."
             )
-        _guarda(v, locals(), (
+        _store(v, locals(), (
             'FPerm', 'FPermCell_fin', 'FPermCell_guess', 'FRet', 'FRetCell_fin', 'FRetCell_guess', 'FugacityPerm',
-            'FugacityRet', 'PPermCell_fin', 'PPermCell_guess', 'PRetCell_fin', 'PRetCell_guess', 'ZPerm', 'ZRet', '_fug_nos',
+            'FugacityRet', 'PPermCell_fin', 'PPermCell_guess', 'PRetCell_fin', 'PRetCell_guess', 'ZPerm', 'ZRet', '_fug_nodes',
             '_lab', '_st', 'alpha', 'error_fugacity', 'error_prev', 'info', 'module', 'solver', 'x0',
         ))
 
-    def _ramo_queda_de_pressao(self, v):
+    def _pressure_drop_branch(self, v):
         """Branch 2 of the outer loop (pressure drop without fugacity): damped fixed point on the pressure profile, with
         an inexact inner solve. Raises SimulationNotConverged after max_num_iterations passes.
 
@@ -1254,7 +1254,7 @@ class SimulatorRunHFM:
         Writes to v: FPerm, FPermCell_fin, FPermCell_guess, FRet, FRetCell_fin, FRetCell_guess, PPermCell_fin,
         PPermCell_guess, PRetCell_fin, PRetCell_guess, ZPerm, ZRet, _lab, _st, alpha, error_pressure, info, solver, x0."""
         (FPermCell_guess, FRetCell_guess, NCells, PPermCell_guess, PRetCell_guess, R, T_guess, _hist, alpha_max, alpha_min,
-         error_pressure, module, props,) = _le(v, (
+         error_pressure, module, props,) = _load(v, (
             'FPermCell_guess', 'FRetCell_guess', 'NCells', 'PPermCell_guess', 'PRetCell_guess', 'R', 'T_guess', '_hist',
             'alpha_max', 'alpha_min', 'error_pressure', 'module', 'props',
         ))
@@ -1301,9 +1301,9 @@ class SimulatorRunHFM:
             module.PRetCell = PRetCell_guess
             module.PPermCell = PPermCell_guess
             _err_q = 0.0
-            if self._q_variavel():
+            if self._q_variable():
                 # State-dependent Q (SS3fd) at the state of this pass
-                _err_q = self._atualiza_q(v, FRetCell_guess, FPermCell_guess, PRetCell_guess, T_guess)
+                _err_q = self._update_q(v, FRetCell_guess, FPermCell_guess, PRetCell_guess, T_guess)
                 module.Permeance = v.Permeance
 
             x0 = module.initial_guess(FRetCell_guess, FPermCell_guess)
@@ -1326,8 +1326,8 @@ class SimulatorRunHFM:
                     self.INNER_TOL_FRACTION * error_pressure,
                     _inner_floor, _inner_cap))
 
-            # Adaptive damping (same schedule as the fugacity branches, convergence.passo_adaptativo)
-            alpha = passo_adaptativo(alpha, error_pressure, error_prev_p, alpha_min, alpha_max)
+            # Adaptive damping (same schedule as the fugacity branches, convergence.adaptive_step)
+            alpha = adaptive_step(alpha, error_pressure, error_prev_p, alpha_min, alpha_max)
             error_prev_p = error_pressure
 
             # Relaxed flow update
@@ -1350,7 +1350,7 @@ class SimulatorRunHFM:
                 if _polished:
                     self._outer_diag = {"branch": 2, "exit": "converged",
                                         "iters": len(_hist)}
-                    if self._q_variavel():
+                    if self._q_variable():
                         self._outer_diag["permeance_error"] = _err_q
                     break
                 # Converged under the inexact inner solve: switch the
@@ -1361,27 +1361,27 @@ class SimulatorRunHFM:
             _lab, _st = self._classify_outer(_hist)
             self._outer_diag = {"branch": 2, "exit": _lab, **_st}
             raise SimulationNotConverged(
-                f"Branch 2 (pressure drop) não convergiu [{_lab}]: "
-                f"erro={error_pressure:.3e} >= tol={self.iteration_tolerance:.3e} "
-                f"após {self.max_num_iterations} iterações."
+                f"Branch 2 (pressure drop) did not converge [{_lab}]: "
+                f"error={error_pressure:.3e} >= tol={self.iteration_tolerance:.3e} "
+                f"after {self.max_num_iterations} iterations."
             )
-        _guarda(v, locals(), (
+        _store(v, locals(), (
             'FPerm', 'FPermCell_fin', 'FPermCell_guess', 'FRet', 'FRetCell_fin', 'FRetCell_guess', 'PPermCell_fin',
             'PPermCell_guess', 'PRetCell_fin', 'PRetCell_guess', 'ZPerm', 'ZRet', '_lab', '_st', 'alpha', 'error_pressure',
             'info', 'solver', 'x0',
         ))
 
-    def _passada_massa(self, v):
+    def _mass_pass(self, v):
         """End of the mass pass: compositions, membrane flux, sealed end, pressure infeasibility and the results object of
         the pass. Raises PressureDropInfeasible when the clamp is still active on the converged profile.
 
         Reads from v: FPermCell_fin, FRetCell_fin, FugacityPerm, FugacityRet, NCells, PPermCell_fin, PRetCell_fin, Permeance,
-        T_guess, _ponta_balanco, components, feed, module, n_comp.
-        Writes to v: FMemb, FMembNeg, FPerm, FRet, ZMemb, ZMembNeg, ZPerm, ZRet, _ponta, k, results."""
+        T_guess, _tip_balance, components, feed, module, n_comp.
+        Writes to v: FMemb, FMembNeg, FPerm, FRet, ZMemb, ZMembNeg, ZPerm, ZRet, _tip, k, results."""
         (FPermCell_fin, FRetCell_fin, FugacityPerm, FugacityRet, NCells, PPermCell_fin, PRetCell_fin, Permeance, T_guess,
-         _ponta_balanco, components, feed, module, n_comp,) = _le(v, (
+         _tip_balance, components, feed, module, n_comp,) = _load(v, (
             'FPermCell_fin', 'FRetCell_fin', 'FugacityPerm', 'FugacityRet', 'NCells', 'PPermCell_fin', 'PRetCell_fin',
-            'Permeance', 'T_guess', '_ponta_balanco', 'components', 'feed', 'module', 'n_comp',
+            'Permeance', 'T_guess', '_tip_balance', 'components', 'feed', 'module', 'n_comp',
         ))
 
         # Common to the three branches and to the mass-only balance.
@@ -1404,10 +1404,10 @@ class SimulatorRunHFM:
 
         # Counter-permeation (01-Dec-2026, SS3em): the backward part of the flux, M_i < 0, from the permeate to the
         # retentate. The mass balance always carried it (signed M); until now the energy and the result dropped it with
-        # the clip above. Below CONTRA_TOL_REL times the inlet flow it is round-off of the linear solves and stays out,
+        # the clip above. Below COUNTER_TOL_REL times the inlet flow it is round-off of the linear solves and stays out,
         # so a pass without counter-permeation runs exactly the former equations (FMembNeg = None).
         _Mneg = np.maximum(-np.asarray(module.last_FMemb, dtype=float), 0.0)
-        _Mneg[_Mneg <= self.CONTRA_TOL_REL * float(np.sum(FRet[0]))] = 0.0
+        _Mneg[_Mneg <= self.COUNTER_TOL_REL * float(np.sum(FRet[0]))] = 0.0
         FMembNeg = None
         ZMembNeg = None
         if np.any(_Mneg > 0.0):
@@ -1419,26 +1419,26 @@ class SimulatorRunHFM:
                 else:
                     ZMembNeg[k] = ZPerm[max(k-1, 0)]   # unused (F-[k] = 0); a valid composition for the property call
 
-        # Sealed end, second order with FECHAMENTO_PONTA = 'balanco' (03-Nov-2026, SS3dj). F_P[N] = 0 leaves node N
+        # Sealed end, second order with TIP_CLOSURE = 'balance' (03-Nov-2026, SS3dj). F_P[N] = 0 leaves node N
         # without a composition of its own (0/0), and `_get_stream_compositions` copies that of node N - 1, the mean
         # flux of the last volume. The physical permeate composition at z = L is that of the LOCAL tip flux,
         # y_i = J_i / sum J (the limit of F_P,i / F_P as F_P -> 0); it goes to ZPerm[N], where U of the last volume,
         # the tip energy balance and the result read it. The mass balance does not read ZPerm[N] (decision of 27-Oct).
         # Without the energy balance none of this is used.
-        _ponta = None
-        if _ponta_balanco and self.energy:
+        _tip = None
+        if _tip_balance and self.energy:
             try:
-                _ponta = self._ponta_fechada(components, ZRet, PRetCell_fin, PPermCell_fin, T_guess, NCells,
+                _tip = self._sealed_tip(components, ZRet, PRetCell_fin, PPermCell_fin, T_guess, NCells,
                                              Permeance)
             except SimulationTimeout:
                 raise
             except Exception:
-                _ponta = None
-            if _ponta is None:
-                self._ponta_recuos += 1      # no positive flux at the tip: extrapolation in this pass
+                _tip = None
+            if _tip is None:
+                self._tip_fallbacks += 1      # no positive flux at the tip: extrapolation in this pass
             else:
                 ZPerm = np.array(ZPerm, dtype=float, copy=True)
-                ZPerm[NCells] = _ponta["y"]
+                ZPerm[NCells] = _tip["y"]
 
         # -------------------------------------------------------------
         # Pressure feasibility on the CONVERGED profile
@@ -1460,10 +1460,10 @@ class SimulatorRunHFM:
             PRf = np.asarray(PRetCell_fin, dtype=float)
             PPf = np.asarray(PPermCell_fin, dtype=float)
             raise PressureDropInfeasible(
-                f"Queda de pressão excede a pressão disponível na solução CONVERGIDA: "
-                f"a equação de momento não tem solução de pressão positiva (P^2 <= 0) ou o "
-                f"permeado passou da pressão de alimentação (PFeed={PRf[0]/1e5:.1f} bar, "
-                f"menor P_R={np.nanmin(PRf)/1e5:.2f} bar, maior P_P={np.nanmax(PPf)/1e5:.2f} bar)."
+                f"Pressure drop exceeds the available pressure in the CONVERGED solution: "
+                f"the momentum equation has no positive-pressure solution (P^2 <= 0) or the "
+                f"permeate rose above the feed pressure (PFeed={PRf[0]/1e5:.1f} bar, "
+                f"lowest P_R={np.nanmin(PRf)/1e5:.2f} bar, highest P_P={np.nanmax(PPf)/1e5:.2f} bar)."
             )
 
         results = SimulatorResultsHFM()
@@ -1489,27 +1489,27 @@ class SimulatorRunHFM:
         results.FMemb_comp = _FMc * self.geometry.NumberOfTubesInParallel
         results.ZMemb = ZMemb
 
-        results.Permeance = self._q_atual()   # (nc,) fixed; (NCells+1, nc) with a state-dependent membrane (volumes, tip)
+        results.Permeance = self._q_current()   # (nc,) fixed; (NCells+1, nc) with a state-dependent membrane (volumes, tip)
         results.viscosity = feed.viscosity
         results.molecularweight = feed.molecularweight
         results.FugacityRet = FugacityRet
         results.FugacityPerm = FugacityPerm
-        _guarda(v, locals(), (
-            'FMemb', 'FMembNeg', 'FPerm', 'FRet', 'ZMemb', 'ZMembNeg', 'ZPerm', 'ZRet', '_ponta', 'k', 'results',
+        _store(v, locals(), (
+            'FMemb', 'FMembNeg', 'FPerm', 'FRet', 'ZMemb', 'ZMembNeg', 'ZPerm', 'ZRet', '_tip', 'k', 'results',
         ))
 
-    def _passada_energia(self, v):
+    def _energy_pass(self, v):
         """Section 5 of the outer loop: energy balance of one pass (Newton in EnergyBalanceSolverHFM, damped update of T).
         Returns True when the temperature converged (the former break). A RuntimeError of the energy Newton propagates.
 
-        Reads from v: FMemb, FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, TFeed, T_guess, ZMemb, ZPerm, ZRet, _ponta, _seg,
+        Reads from v: FMemb, FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, TFeed, T_guess, ZMemb, ZPerm, ZRet, _tip, _seg,
         alpha_energy, components, error_prev_energy, results.
         Writes to v: T_guess, alpha_energy, energy_solver, error, error_prev_energy, k, thermo_membrane, thermo_permeate,
         thermo_retentate."""
-        (FMemb, FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, TFeed, T_guess, ZMemb, ZPerm, ZRet, _ponta, _seg,
-         alpha_energy, components, error_prev_energy, results, FMembNeg, ZMembNeg,) = _le(v, (
+        (FMemb, FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, TFeed, T_guess, ZMemb, ZPerm, ZRet, _tip, _seg,
+         alpha_energy, components, error_prev_energy, results, FMembNeg, ZMembNeg,) = _load(v, (
             'FMemb', 'FPerm', 'FRet', 'NCells', 'PPermCell_fin', 'PRetCell_fin', 'TFeed', 'T_guess', 'ZMemb', 'ZPerm', 'ZRet',
-            '_ponta', '_seg', 'alpha_energy', 'components', 'error_prev_energy', 'results', 'FMembNeg', 'ZMembNeg',
+            '_tip', '_seg', 'alpha_energy', 'components', 'error_prev_energy', 'results', 'FMembNeg', 'ZMembNeg',
         ))
         # Reuse the CoolProp property objects across outer iterations
         # (updating P/T/Z in place) instead of rebuilding them each pass.
@@ -1519,16 +1519,16 @@ class SimulatorRunHFM:
         if _seg:
             # enthalpy of the flux of each volume at the mean state: mean retentate pressure (the mean temperature enters
             # the energy residual), with the same mean as the driving force
-            from .segunda_ordem import media_pressao
+            from .second_order import mean_pressure
             _PRm = np.array(PRetCell_fin, dtype=float, copy=True)
-            _PRm[1:] = media_pressao(_PRm[:-1], _PRm[1:], self.media_P_axial)
+            _PRm[1:] = mean_pressure(_PRm[:-1], _PRm[1:], self.axial_mean_P)
             _TRm = np.array(T_guess[:NCells+1], dtype=float, copy=True)
             _TRm[1:] = 0.5 * (_TRm[:-1] + _TRm[1:])
             thermo_membrane = self._thermo_reuse("_thermo_memb_cache", components, _PRm, _TRm, ZMemb, _fg, NCells,
-                                                 com_transporte=False)
+                                                 with_transport=False)
         else:
             thermo_membrane = self._thermo_reuse("_thermo_memb_cache", components, PRetCell_fin, T_guess[:NCells+1], ZMemb, _fg, NCells,
-                                                 com_transporte=False)
+                                                 with_transport=False)
 
         Ucalculated = UCalculation(geom=self.geometry, support_porosity=self.SUPPORT_POROSITY,
                                    k_polymer=self.K_POLYMER)
@@ -1539,45 +1539,45 @@ class SimulatorRunHFM:
             # (length NCells+1). Map segment areas to nodes by repeating
             # the last segment for the closed end. In the uniform-mesh
             # case this reproduces the previous scalar behaviour exactly.
-            _area_node = area_da_celula_por_no(self.geometry.AREA_SEG)
+            _area_node = cell_area_per_node(self.geometry.AREA_SEG)
             UA = _area_node * self.heat_transfer_coef
         else:
             UA = None
 
-        _ponta_e = None
-        if _ponta is not None:
+        _tip_e = None
+        if _tip is not None:
             # state of the tip gas on the retentate side, for h_M(T_R[N], P_R[N], y_tip)
-            _th_ponta = self._thermo_reuse("_thermo_ponta_cache", components,
+            _th_tip = self._thermo_reuse("_thermo_tip_cache", components,
                                            np.array([PRetCell_fin[NCells]], dtype=float),
                                            np.array([T_guess[NCells]], dtype=float),
-                                           np.asarray(_ponta["y"], dtype=float)[None, :], _fg, 0,
-                                           com_transporte=False)
-            _ponta_e = {"J": _ponta["S"], "thermo": _th_ponta}
+                                           np.asarray(_tip["y"], dtype=float)[None, :], _fg, 0,
+                                           with_transport=False)
+            _tip_e = {"J": _tip["S"], "thermo": _th_tip}
 
         # Counter-permeation (01-Dec-2026, SS3em): state of the backward flux, at the permeate side of each volume
         # (upwind: permeate node k-1; second order: mean permeate pressure and temperature of the volume). The energy
         # balance sets the temperature at every Newton step; here only P and Z matter.
-        thermo_contra = None
+        thermo_counter = None
         if FMembNeg is not None:
             _PPc = np.array(PPermCell_fin, dtype=float, copy=True)
             _TPc = np.array(T_guess[NCells+1:], dtype=float, copy=True)
             if _seg:
-                from .segunda_ordem import media_pressao
-                _PPc[1:] = media_pressao(_PPc[:-1], _PPc[1:], self.media_P_axial)
+                from .second_order import mean_pressure
+                _PPc[1:] = mean_pressure(_PPc[:-1], _PPc[1:], self.axial_mean_P)
                 _TPc[1:] = 0.5 * (_TPc[:-1] + _TPc[1:])
             else:
                 _PPc[1:] = _PPc[:-1].copy()
                 _TPc[1:] = _TPc[:-1].copy()
-            thermo_contra = self._thermo_reuse("_thermo_contra_cache", components, _PPc, _TPc, ZMembNeg, _fg, NCells,
-                                               com_transporte=False)
+            thermo_counter = self._thermo_reuse("_thermo_counter_cache", components, _PPc, _TPc, ZMembNeg, _fg, NCells,
+                                               with_transport=False)
 
         energy_module = EnergyBalanceHFM(
             FRet=FRet, FPer=FPerm, PRet=PRetCell_fin, PPerm=PPermCell_fin,
             ZRet=ZRet, ZPerm=ZPerm, thermo_retentate=thermo_retentate,
             thermo_permeate=thermo_permeate, thermo_membrane=thermo_membrane,
             T_ret_in=TFeed, UA=UA, UCalculation=Ucalculated, FMemb=FMemb, ZMemb=ZMemb, geom=self.geometry,
-            esquema=("segunda_ordem" if _seg else "upwind"), ponta=_ponta_e,
-            FMembNeg=FMembNeg, thermo_contra=thermo_contra
+            scheme=("second_order" if _seg else "upwind"), tip=_tip_e,
+            FMembNeg=FMembNeg, thermo_counter=thermo_counter
         )
 
         energy_solver = EnergyBalanceSolverHFM(energy_module)
@@ -1588,7 +1588,7 @@ class SimulatorRunHFM:
         T_ret_per_new = np.concatenate((energy_results["T_ret"], energy_results["T_per"]))
         error = np.max(np.abs(T_ret_per_new[:-1] - T_guess[:-1]))
 
-        alpha_energy = passo_adaptativo(alpha_energy, error, error_prev_energy, 0.05, 1.0)
+        alpha_energy = adaptive_step(alpha_energy, error, error_prev_energy, 0.05, 1.0)
         error_prev_energy = error
         T_guess = (1 - alpha_energy) * T_guess + alpha_energy * T_ret_per_new.copy()
 
@@ -1599,11 +1599,11 @@ class SimulatorRunHFM:
         hPerm = np.zeros(NCells+1)
         hMemb = np.zeros(NCells+1)
 
-        # 25-Nov-2026 (SS3dy): through the balance's atualiza_estado, which skips a state the object is already in (the
+        # 25-Nov-2026 (SS3dy): through the balance's update_mixture_state, which skips a state the object is already in (the
         # retentate and permeate are at the final Newton T; the membrane, in second order, was at the mean T).
-        energy_module.atualiza_estado(thermo_retentate, results.T_ret)
-        energy_module.atualiza_estado(thermo_permeate, results.T_per)
-        energy_module.atualiza_estado(thermo_membrane, results.T_ret)
+        energy_module.update_mixture_state(thermo_retentate, results.T_ret)
+        energy_module.update_mixture_state(thermo_permeate, results.T_per)
+        energy_module.update_mixture_state(thermo_membrane, results.T_ret)
 
         for k in range(NCells+1):
             hRet[k] = thermo_retentate.props[k]["bulk"]["hmolar"]
@@ -1616,30 +1616,30 @@ class SimulatorRunHFM:
 
 
         results.UA = energy_module.UA
-        results.U = results.UA / area_da_celula_por_no(self.geometry.AREA_SEG)
-        _guarda(v, locals(), (
+        results.U = results.UA / cell_area_per_node(self.geometry.AREA_SEG)
+        _store(v, locals(), (
             'T_guess', 'alpha_energy', 'energy_solver', 'error', 'error_prev_energy', 'k', 'thermo_membrane', 'thermo_permeate',
             'thermo_retentate',
         ))
         return error < self.ENERGY_CONVERGENCE_TOL
 
-    def _portao_final(self, v):
-        """Section 5b of the former _run_impl: final residual gate (portao.py). Raises SimulationNotConverged on a violation.
+    def _final_gate(self, v):
+        """Section 5b of the former _run_impl: final residual gate (residual_gate.py). Raises SimulationNotConverged on a violation.
 
         Reads from v: FFeed, FPermCell_fin, FRetCell_fin, FugacityPerm, FugacityRet, NCells, PPermCell_fin, PRetCell_fin,
-        Permeance, R, T_guess, ZPerm, ZRet, _ponta, _ponta_balanco, _seg, energy_solver, k, module, props, results.
+        Permeance, R, T_guess, ZPerm, ZRet, _tip, _tip_balance, _seg, energy_solver, k, module, props, results.
         Writes to v: nothing."""
         (FFeed, FPermCell_fin, FRetCell_fin, FugacityPerm, FugacityRet, NCells, PPermCell_fin, PRetCell_fin, Permeance, R,
-         T_guess, ZPerm, ZRet, _ponta, _ponta_balanco, _seg, energy_solver, k, module, props, results,) = _le(v, (
+         T_guess, ZPerm, ZRet, _tip, _tip_balance, _seg, energy_solver, k, module, props, results,) = _load(v, (
             'FFeed', 'FPermCell_fin', 'FRetCell_fin', 'FugacityPerm', 'FugacityRet', 'NCells', 'PPermCell_fin', 'PRetCell_fin',
-            'Permeance', 'R', 'T_guess', 'ZPerm', 'ZRet', '_ponta', '_ponta_balanco', '_seg', 'energy_solver', 'k', 'module',
+            'Permeance', 'R', 'T_guess', 'ZPerm', 'ZRet', '_tip', '_tip_balance', '_seg', 'energy_solver', 'k', 'module',
             'props', 'results',
         ))
 
         # Permeate clamp of pressure_drop.py still active on the converged profile (17-Dec-2026, task 88, SS3fb): the
         # profile does not satisfy the momentum equation, so this is non-convergence (next rung), not infeasibility.
         if self.pressure_drop and float(np.nanmax(np.asarray(PPermCell_fin, dtype=float))) >= float(self.feed.pressure):
-            raise SimulationNotConverged("trava P_P <= P_alimentação ativa na solução convergida")
+            raise SimulationNotConverged("clamp P_P <= P_feed active in the converged solution")
         # Model hypothesis (17-Dec-2026, task 88, SS3fb): the permeate flows to the outlet, F_P[k] > 0 for k < N. Measured
         # never violated in 234 candidates, extreme ones included (tools/criterio_pressao_17dez/); outside it the
         # candidate is UNRESOLVED, not infeasible.
@@ -1647,79 +1647,79 @@ class SimulatorRunHFM:
         _FPt = _FPt.sum(axis=1) if _FPt.ndim == 2 else _FPt
         if np.any(~(_FPt[:NCells] > 0.0)):
             _kr = int(np.argmin(np.where(np.isfinite(_FPt[:NCells]), _FPt[:NCells], -np.inf)))
-            raise PermeadoReverso(f"F_P <= 0 no nó {_kr}/{NCells} da solução convergida: o permeado escoaria para a ponta "
-                                  f"fechada, fora da hipótese do modelo")
+            raise ReversePermeate(f"F_P <= 0 at node {_kr}/{NCells} of the converged solution: the permeate would flow to the "
+                                  f"sealed end, outside the model hypothesis")
         # Forward flux at the sealed end (17-Dec-2026, task 88, SS3fb): the local permeate of the tip exists (y_tip), i.e.
         # sum_i fR_i / (phiP_i P_P) > 1 at node N (P_R > P_P in partial pressures). With F_P >= 0 the permeate pressure
         # is largest at the tip, so this bounds P_P along the whole module. Skipped when the retentate reaches the tip
         # with no flow (oversized modules), where the tip composition is undefined.
         _FRN = np.asarray(FRetCell_fin, dtype=float)[NCells]
         if _FRN.sum() > 1e-12 * float(np.sum(np.asarray(FRetCell_fin, dtype=float)[0])):
-            from .segunda_ordem import ytip_do_retentado, q_ponta
+            from .second_order import ytip_from_retentate, q_tip
             _phR = _phP = None
             if self.use_fugacity and getattr(self, "_phi_ret", None) is not None:
                 _phR = np.asarray(self._phi_ret, dtype=float)[NCells]
                 _phP = np.asarray(self._phi_perm, dtype=float)[NCells]
-            if ytip_do_retentado(_FRN, PRetCell_fin[NCells], PPermCell_fin[NCells], q_ponta(Permeance), _phR,
+            if ytip_from_retentate(_FRN, PRetCell_fin[NCells], PPermCell_fin[NCells], q_tip(Permeance), _phR,
                                  _phP)[0] is None:
-                raise PermeadoReverso(f"sem fluxo para a frente na ponta fechada da solução convergida "
+                raise ReversePermeate(f"no forward flux at the sealed end of the converged solution "
                                       f"(P_R={PRetCell_fin[NCells]/1e5:.2f} bar, P_P={PPermCell_fin[NCells]/1e5:.2f} bar): "
-                                      f"fora da hipótese do modelo")
+                                      f"outside the model hypothesis")
 
         # ---------------------------------------------------------
         # 5b. FINAL RESIDUAL GATE (04-Oct-2026, code review C1 and B4)
         # ---------------------------------------------------------
         # The returned state is checked against the model equations: global and per-cell mass, permeation law,
         # pressure drop and energy. Outside the limit the candidate goes to the next rung of the ladder, like any
-        # non-convergence; with the ladder exhausted it is UNRESOLVED. See portao.py.
-        _forca_media = None
+        # non-convergence; with the ladder exhausted it is UNRESOLVED. See residual_gate.py.
+        _mean_driving_force = None
         if _seg:
             # the permeation law of the gate at the mean state, with the final flows and pressures
-            from .segunda_ordem import forca_motriz
-            _fm = forca_motriz(FRetCell_fin, FPermCell_fin, PRetCell_fin, PPermCell_fin, Permeance,
+            from .second_order import driving_force
+            _fm = driving_force(FRetCell_fin, FPermCell_fin, PRetCell_fin, PPermCell_fin, Permeance,
                                self.geometry.AREA_SEG,
                                phiR=self._phi_ret if self.use_fugacity else None,
                                phiP=self._phi_perm if self.use_fugacity else None,
-                               modo_P=self.media_P_axial, corte_rigidez=self.corte_rigidez_axial,
-                               ytip_ultimo=getattr(self, "_ytip", False),
-                               meio_volume=getattr(self, "_meio", False))
-            _forca_media = (_fm[0], _fm[1])
-        _res_fin = residuos_finais(
+                               mode_P=self.axial_mean_P, stiffness_cutoff=self.axial_stiffness_cutoff,
+                               ytip_last=getattr(self, "_ytip", False),
+                               half_volume=getattr(self, "_half", False))
+            _mean_driving_force = (_fm[0], _fm[1])
+        _res_fin = final_residuals(
             self, FFeed, FRetCell_fin, FPermCell_fin, module.last_FMemb, Permeance,
             self.geometry.AREA_SEG, FugacityRet, FugacityPerm, PRetCell_fin,
             PPermCell_fin, ZRet, ZPerm, T_guess, NCells, props, R,
             bool(self.use_fugacity),
-            getattr(energy_solver, "residuo_final", None) if self.energy else None,
-            forca_media=_forca_media)
-        if getattr(self, "_erro_q_final", None) is not None:
-            _res_fin["permeancia"] = float(self._erro_q_final)     # state-dependent membrane (SS3ff)
-        results.residuos_finais = _res_fin
+            getattr(energy_solver, "final_residual", None) if self.energy else None,
+            mean_driving_force=_mean_driving_force)
+        if getattr(self, "_q_error_final", None) is not None:
+            _res_fin["permeance_profile"] = float(self._q_error_final)     # state-dependent membrane (SS3ff)
+        results.final_residuals = _res_fin
         # Sealed end (SS3dj): which equation closed T_P[N] in the final pass, and the local tip state.
         if _seg and not self.energy:
-            results.ponta_fechada = {"fechamento": "sem balanco de energia", "recuos": 0}
+            results.sealed_tip = {"closure": "no energy balance", "fallbacks": 0}
         elif _seg:
-            if _ponta_balanco and _ponta is not None:
-                results.ponta_fechada = {"fechamento": "balanco", "y": np.asarray(_ponta["y"], dtype=float),
-                                         "J": np.asarray(_ponta["J"], dtype=float), "S": float(_ponta["S"]),
-                                         "recuos": int(self._ponta_recuos)}
+            if _tip_balance and _tip is not None:
+                results.sealed_tip = {"closure": "balance", "y": np.asarray(_tip["y"], dtype=float),
+                                         "J": np.asarray(_tip["J"], dtype=float), "S": float(_tip["S"]),
+                                         "fallbacks": int(self._tip_fallbacks)}
             else:
-                results.ponta_fechada = {"fechamento": "extrapolacao" if not _ponta_balanco
-                                         else "extrapolacao (sem fluxo positivo na ponta)",
-                                         "recuos": int(self._ponta_recuos)}
-        _viol = violacoes(_res_fin, getattr(self, "LIMITES_PORTAO", None))
+                results.sealed_tip = {"closure": "extrapolation" if not _tip_balance
+                                         else "extrapolation (no positive flux at the tip)",
+                                         "fallbacks": int(self._tip_fallbacks)}
+        _viol = violations(_res_fin, getattr(self, "GATE_LIMITS", None))
         if _viol:
             raise SimulationNotConverged(
-                "Portão de resíduo: " + ", ".join(
+                "Residual gate: " + ", ".join(
                     f"{k} = {v:.2e} > {lim:.0e}" for k, (v, lim) in _viol.items()))
 
-    def _orvalho(self, v):
+    def _dew(self, v):
         """Section 6 of the former _run_impl: dew point (lazy source on the result) and dew temperatures for reporting.
 
         Reads from v: NCells, PPermCell_fin, PRetCell_fin, T_guess, ZPerm, ZRet, components, results, thermo_membrane,
         thermo_permeate, thermo_retentate.
         Writes to v: nothing."""
         (NCells, PPermCell_fin, PRetCell_fin, T_guess, ZPerm, ZRet, components, results, thermo_membrane, thermo_permeate,
-         thermo_retentate,) = _le(v, (
+         thermo_retentate,) = _load(v, (
             'NCells', 'PPermCell_fin', 'PRetCell_fin', 'T_guess', 'ZPerm', 'ZRet', 'components', 'results', 'thermo_membrane',
             'thermo_permeate', 'thermo_retentate',
         ))
@@ -1741,11 +1741,11 @@ class SimulatorRunHFM:
             # (rebuilding costs nothing measurable: the cost is the PT flash). The result object also stops holding
             # CoolProp objects. SS3bp
             _inst = dict(
-                componentes=list(components),
+                comp_names=list(components),
                 eos=self.eospackage,
                 force_gas=bool(self.force_phase),
-                aprox=float(self.dew_approach_K),
-                checar_perm=bool(self.check_dew_permeate),
+                approx=float(self.dew_approach_K),
+                check_perm=bool(self.check_dew_permeate),
                 P_ret=np.array(PRetCell_fin, dtype=float, copy=True),
                 T_ret=np.array(results.T_ret, dtype=float, copy=True),
                 Z_ret=np.array(ZRet, dtype=float, copy=True),
@@ -1753,29 +1753,29 @@ class SimulatorRunHFM:
                 T_perm=np.array(results.T_per, dtype=float, copy=True),
                 Z_perm=np.array(ZPerm, dtype=float, copy=True),
             )
-            _estabilidade = self._dew_stability
+            _stability = self._dew_stability
 
-            def _avaliar_orvalho(inst=_inst, estabilidade=_estabilidade):
+            def _evaluate_dew(inst=_inst, stability=_stability):
                 """Lazy dew check on the stored copies: (ok, bad node, side). Called by SimulatorResultsHFM."""
                 def _obj(P, T, Z):
                     """CoolProp property object for the stored profiles."""
                     return MixPropertiesCoolPropHEOS(
-                        components=inst['componentes'], P=P, T=T, Z=Z,
+                        components=inst['comp_names'], P=P, T=T, Z=Z,
                         force_gas_phase=inst['force_gas'], eos=inst['eos'])
-                ok_r, bad_r = estabilidade(
+                ok_r, bad_r = stability(
                     _obj(inst['P_ret'], inst['T_ret'], inst['Z_ret']),
-                    inst['T_ret'], inst['aprox'])
+                    inst['T_ret'], inst['approx'])
                 if not ok_r:
                     return False, bad_r, "retentate"
-                if inst['checar_perm']:
-                    ok_p, bad_p = estabilidade(
+                if inst['check_perm']:
+                    ok_p, bad_p = stability(
                         _obj(inst['P_perm'], inst['T_perm'], inst['Z_perm']),
-                        inst['T_perm'], inst['aprox'])
+                        inst['T_perm'], inst['approx'])
                     if not ok_p:
                         return False, bad_p, "permeate"
                 return True, None, None
 
-            results.set_dew_source(_avaliar_orvalho)
+            results.set_dew_source(_evaluate_dew)
         else:
             results.dew_ok = True
             results.dew_bad_node = None
@@ -1790,12 +1790,12 @@ class SimulatorRunHFM:
             results.Tdew_per = T_guess[:NCells+1] * 0
             results.Tdew_mem = T_guess[:NCells+1] * 0
 
-    def _hidraulica_e_chute_quente(self, v):
+    def _hydraulics_and_warm_guess(self, v):
         """Section 7 of the former _run_impl: hydraulics at the converged state, warm-start profiles, and the result.
 
         Reads from v: FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, R, T_guess, ZPerm, ZRet, props, results.
         Writes to v: nothing."""
-        (FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, R, T_guess, ZPerm, ZRet, props, results,) = _le(v, (
+        (FPerm, FRet, NCells, PPermCell_fin, PRetCell_fin, R, T_guess, ZPerm, ZRet, props, results,) = _load(v, (
             'FPerm', 'FRet', 'NCells', 'PPermCell_fin', 'PRetCell_fin', 'R', 'T_guess', 'ZPerm', 'ZRet', 'props', 'results',
         ))
 
@@ -1804,14 +1804,14 @@ class SimulatorRunHFM:
         # ---------------------------------------------------------
         # Velocity and Reynolds on both sides, node by node, so that the constraint function checks (52)-(53) and
         # (45)-(46) on the profile and not only through the bounds of the cuts. Temperature: from the energy balance
-        # when it runs, otherwise the one the model used (T_guess). See hidraulica.py.
+        # when it runs, otherwise the one the model used (T_guess). See hydraulics.py.
         if self.energy and results.T_ret is not None and results.T_per is not None:
             _T_ret_h = np.asarray(results.T_ret, dtype=float)
             _T_per_h = np.asarray(results.T_per, dtype=float)
         else:
             _T_ret_h = np.asarray(T_guess[:NCells+1], dtype=float)
             _T_per_h = np.asarray(T_guess[NCells+1:], dtype=float)
-        _hid = perfis_hidraulicos(self, props, R, FRet, FPerm, ZRet, ZPerm,
+        _hid = hydraulic_profiles(self, props, R, FRet, FPerm, ZRet, ZPerm,
                                   PRetCell_fin, PPermCell_fin, _T_ret_h, _T_per_h)
         results.v_ret = _hid["v_ret"]
         results.v_perm = _hid["v_perm"]

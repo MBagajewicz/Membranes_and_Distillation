@@ -9,7 +9,7 @@
 #0.3       17-Sep-2026    Joao Tupinamba                 dew_ok, dew_bad_node and dew_bad_side became LAZY, evaluated on first
 #                                                         access via set_dew_source. The phase-stability test costs 62-93% of a
 #                                                         candidate and in the real evaluation order almost every candidate is
-#                                                         rejected earlier by a free constraint. New read-only dew_avaliado flag
+#                                                         rejected earlier by a free constraint. New read-only dew_evaluated flag
 #                                                         so diagnostics never report an omission as a verdict. SS3bn
 #0.4       17-Dec-2026    Joao Tupinamba                 Export message in ASCII: the emoji stopped a run whose output was
 #                                                         redirected to a file on Windows (UnicodeEncodeError, cp1252)
@@ -65,11 +65,11 @@ class SimulatorResultsHFM:
         self.UA: np.ndarray = np.array([])
         self.U: np.ndarray = np.array([])
         # Second order (03-Nov-2026, SS3dj): equation that closed T_P[N] and local state of the sealed end,
-        # {'fechamento', 'y', 'J', 'S', 'recuos'}; None in upwind. A dict, so it stays out of the golden master by construction.
-        self.ponta_fechada = None
+        # {'closure', 'y', 'J', 'S', 'fallbacks'}; None in upwind. A dict, so it stays out of the golden master by construction.
+        self.sealed_tip = None
 
         # -----------------------------
-        # hidraulica no estado convergido (04-Out-2026, revisao A1; hidraulica.py)
+        # hydraulics no mix_state convergido (04-Out-2026, revisao A1; hydraulics.py)
         # -----------------------------
         self.v_ret: np.ndarray = np.array([])     # superficial shell velocity [m/s], per node
         self.v_perm: np.ndarray = np.array([])    # bore velocity [m/s], per node
@@ -83,13 +83,13 @@ class SimulatorResultsHFM:
 
         # Ladder rung that returned this result (25-Nov-2026, SS3dy): 'cumulative_sum' (rung 1, fixed point with the
         # mass balance by cumulative sum; called 'LU' until 03-Dec-2026), 'marching' or 'least_squares'. None when
-        # there was no result (time budget or error). 'escada esgotada' (infeasible by pressure on a non-converged
-        # iterate) no longer exists since 03-Dec-2026 (task 15). retentativa_fria: the result came from the last
-        # attempt, from a cold start. phi_cada_passada: the whole ladder was redone with phi at every pass of the mass
+        # there was no result (time budget or error). 'ladder exhausted' (infeasible by pressure on a non-converged
+        # iterate) no longer exists since 03-Dec-2026 (task 15). cold_retry: the result came from the last
+        # attempt, from a cold start. phi_every_pass: the whole ladder was redone with phi at every pass of the mass
         # loop.
-        self.degrau = None
-        self.retentativa_fria: bool = False
-        self.phi_cada_passada: bool = False
+        self.rung = None
+        self.cold_retry: bool = False
+        self.phi_every_pass: bool = False
 
         # Outcome flags. `feasible = False` alone does NOT mean "proven
         # infeasible": `timed_out` and `errored` both mean the candidate could
@@ -112,7 +112,7 @@ class SimulatorResultsHFM:
         self._dew_ok = None          # None = not evaluated yet
         self._dew_bad_node = None
         self._dew_bad_side = None
-        self._dew_fonte = None       # callable installed by the simulator
+        self._dew_source = None       # callable installed by the simulator
         self.Tdew_ret: np.ndarray = np.array([])
         self.Tdew_per: np.ndarray = np.array([])
         self.Tdew_mem: np.ndarray = np.array([])
@@ -129,32 +129,32 @@ class SimulatorResultsHFM:
     # ------------------------------------------------------------------
     # Dew point, evaluated on first access
     # ------------------------------------------------------------------
-    def set_dew_source(self, fonte):
+    def set_dew_source(self, source):
         """Install the callable that evaluates the dew point; it returns (ok, node, side)."""
-        self._dew_fonte = fonte
+        self._dew_source = source
 
-    def _garantir_orvalho(self):
+    def _ensure_dew(self):
         """Evaluate the dew point once, through the installed source, on first need."""
-        if self._dew_ok is None and self._dew_fonte is not None:
-            ok, no, lado = self._dew_fonte()
+        if self._dew_ok is None and self._dew_source is not None:
+            ok, no, stream_side = self._dew_source()
             self._dew_ok = bool(ok)
             self._dew_bad_node = no
-            self._dew_bad_side = lado
+            self._dew_bad_side = stream_side
         elif self._dew_ok is None:
             # No source installed (energy balance off, or a result built by hand): passed by default, as before.
             self._dew_ok = True
 
-    def verificar_orvalho(self):
+    def check_dew(self):
         """Force the dew-point evaluation and return (ok, node, side).
 
         For STANDALONE use of the simulator. In the enumeration the constraint layer reads `dew_ok` itself, after the
         free constraints pass; a single simulation does not go through there and calls this instead.
         """
-        self._garantir_orvalho()
+        self._ensure_dew()
         return self._dew_ok, self._dew_bad_node, self._dew_bad_side
 
     @property
-    def dew_avaliado(self) -> bool:
+    def dew_evaluated(self) -> bool:
         """True if the phase test HAS been done for this candidate.
 
         A candidate rejected by a cheap constraint never pays for the dew point, so its `dew_ok` is an omission, not a
@@ -165,35 +165,35 @@ class SimulatorResultsHFM:
     @property
     def dew_ok(self) -> bool:
         """True if every node is clear of the dew point (evaluated on first access)."""
-        self._garantir_orvalho()
+        self._ensure_dew()
         return self._dew_ok
 
     @dew_ok.setter
-    def dew_ok(self, valor):
+    def dew_ok(self, value):
         """Set the verdict directly (results built without a source)."""
-        self._dew_ok = bool(valor)
+        self._dew_ok = bool(value)
 
     @property
     def dew_bad_node(self):
         """First node that failed the dew test, or None (evaluated on first access)."""
-        self._garantir_orvalho()
+        self._ensure_dew()
         return self._dew_bad_node
 
     @dew_bad_node.setter
-    def dew_bad_node(self, valor):
+    def dew_bad_node(self, value):
         """Set the failing node directly."""
-        self._dew_bad_node = valor
+        self._dew_bad_node = value
 
     @property
     def dew_bad_side(self):
         """Side that failed the dew test ('retentate' or 'permeate'), or None (evaluated on first access)."""
-        self._garantir_orvalho()
+        self._ensure_dew()
         return self._dew_bad_side
 
     @dew_bad_side.setter
-    def dew_bad_side(self, valor):
+    def dew_bad_side(self, value):
         """Set the failing side directly."""
-        self._dew_bad_side = valor
+        self._dew_bad_side = value
 
     @property
     def stage_cut(self):

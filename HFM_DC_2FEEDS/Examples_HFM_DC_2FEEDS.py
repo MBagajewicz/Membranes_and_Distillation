@@ -198,7 +198,7 @@ Example1 = {
             'Nsmin': 7,  # Minimum number of stages (Condenser + 11 stages within the column + Reboiler)
             'Nfmin': 3,  # Minimum feed tray
             'Pcol': 1e5,
-            # Column Pressure (Pa) - constant throughout the column --> Pendência: consider some pressure drop
+            # Column Pressure (Pa) - constant throughout the column --> To do: consider some pressure drop
 
             # Feed Data
             'z_f': [[0.7686,0.2314],[0.3200,0.6800]],  # [Feed 1,Feed2] molar composition [Benzene, Toluene]
@@ -428,7 +428,7 @@ Example2 = {
             'Nsmin': 7,  # Minimum number of stages (Condenser + 11 stages within the column + Reboiler)
             'Nfmin': 3,  # Minimum feed tray
             'Pcol': 1e5,
-            # Column Pressure (Pa) - constant throughout the column --> Pendência: consider some pressure drop
+            # Column Pressure (Pa) - constant throughout the column --> To do: consider some pressure drop
 
             # Feed Data
             'z_f': [[0.9140, 0.0860],[0.3499, 0.6501]],  # [Feed 1,Feed2] molar composition [Benzene, Toluene]
@@ -659,7 +659,7 @@ Example3 = {
             'Nsmin': 7,  # Minimum number of stages (Condenser + 11 stages within the column + Reboiler)
             'Nfmin': 3,  # Minimum feed tray
             'Pcol': 20e5,
-            # Column Pressure (Pa) - constant throughout the column --> Pendência: consider some pressure drop
+            # Column Pressure (Pa) - constant throughout the column --> To do: consider some pressure drop
 
             # Feed Data
             'z_f': [[0.6390, 0.3610],[0.4600, 0.5400]],  # [Feed 1,Feed2] molar composition [Benzene, Toluene]

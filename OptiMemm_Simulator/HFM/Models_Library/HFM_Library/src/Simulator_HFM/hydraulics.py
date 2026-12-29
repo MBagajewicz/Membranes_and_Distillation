@@ -12,16 +12,16 @@ THE SAME QUANTITIES AS THE MOMENTUM MODEL
   * bore area  A_b = N pi d_i^2 / 4 and diameter d_i (those of K_bore);
   * molar volume  V_m = Z R T / P, with the Z of the pressure drop (the fugacity one, lagged as there; 1 in the ideal
     branch) and the simulator's R;
-  * viscosity from the same source as the pressure drop (`fontes_transporte.viscosidade_nos`), at the converged (P, T, x).
+  * viscosity from the same source as the pressure drop (`transport_sources.viscosity_nodes`), at the converged (P, T, x).
 
 Superficial velocity  v = F V_m / A.  Reynolds  Re = (F M / A) d / mu, with M the molar mass of the mixture at the node.
 """
 import numpy as np
 
-from .fontes_transporte import viscosidade_nos
+from .transport_sources import viscosity_nodes
 
 
-def perfis_hidraulicos(sim, props, R, FRet, FPerm, ZRet, ZPerm, PRet, PPerm, T_ret, T_per):
+def hydraulic_profiles(sim, props, R, FRet, FPerm, ZRet, ZPerm, PRet, PPerm, T_ret, T_per):
     """Velocity [m/s] and Reynolds profiles on both sides, one value per node.
 
     The flows are those of ONE tube (the simulator's, before multiplying by `NumberOfTubesInParallel`): velocity and
@@ -32,16 +32,16 @@ def perfis_hidraulicos(sim, props, R, FRet, FPerm, ZRet, ZPerm, PRet, PPerm, T_r
     """
     geom = sim.geometry
 
-    def _escalar(x):
+    def _scalar(x):
         """A scalar from a scalar or a one-element array."""
         # The geometry arrives as a scalar or as a one-element array (the calculation layer passes arrays).
         return float(np.asarray(x, dtype=float).ravel()[0])
 
-    N = _escalar(geom.NFibers)
-    d_o = _escalar(geom.DiamFiber_o)
-    d_i = _escalar(geom.DiamFiber_i)
-    D = _escalar(geom.DiamShell)
-    A_casco = np.pi * (D ** 2 - N * d_o ** 2) / 4.0
+    N = _scalar(geom.NFibers)
+    d_o = _scalar(geom.DiamFiber_o)
+    d_i = _scalar(geom.DiamFiber_i)
+    D = _scalar(geom.DiamShell)
+    A_shell = np.pi * (D ** 2 - N * d_o ** 2) / 4.0
     d_h = (D ** 2 - N * d_o ** 2) / (D + N * d_o)
     A_bore = N * np.pi * d_i ** 2 / 4.0
 
@@ -54,16 +54,16 @@ def perfis_hidraulicos(sim, props, R, FRet, FPerm, ZRet, ZPerm, PRet, PPerm, T_r
     T_ret = np.asarray(T_ret, dtype=float)
     T_per = np.asarray(T_per, dtype=float)
 
-    usa_Z = bool(sim.use_fugacity_and_Z) and getattr(sim, "_Z_ret_last", None) is not None
-    Zc_ret = np.asarray(sim._Z_ret_last, dtype=float) if usa_Z else np.ones_like(FRet)
-    Zc_perm = np.asarray(sim._Z_perm_last, dtype=float) if usa_Z else np.ones_like(FPerm)
+    uses_Z = bool(sim.use_fugacity_and_Z) and getattr(sim, "_Z_ret_last", None) is not None
+    Zc_ret = np.asarray(sim._Z_ret_last, dtype=float) if uses_Z else np.ones_like(FRet)
+    Zc_perm = np.asarray(sim._Z_perm_last, dtype=float) if uses_Z else np.ones_like(FPerm)
 
-    mu_ret = viscosidade_nos(sim, props, PRet, T_ret, ZRet)
-    mu_perm = viscosidade_nos(sim, props, PPerm, T_per, ZPerm)
+    mu_ret = viscosity_nodes(sim, props, PRet, T_ret, ZRet)
+    mu_perm = viscosity_nodes(sim, props, PPerm, T_per, ZPerm)
     M = np.asarray(props.M, dtype=float)
 
-    v_ret = FRet * Zc_ret * R * T_ret / (PRet * A_casco)
+    v_ret = FRet * Zc_ret * R * T_ret / (PRet * A_shell)
     v_perm = FPerm * Zc_perm * R * T_per / (PPerm * A_bore)
-    Re_ret = FRet * (ZRet @ M) * d_h / (A_casco * mu_ret)
+    Re_ret = FRet * (ZRet @ M) * d_h / (A_shell * mu_ret)
     Re_perm = FPerm * (ZPerm @ M) * d_i / (A_bore * mu_perm)
     return {"v_ret": v_ret, "v_perm": v_perm, "Re_ret": Re_ret, "Re_perm": Re_perm}
