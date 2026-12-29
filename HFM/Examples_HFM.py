@@ -356,6 +356,7 @@ Example2 = {
             'KEY_COMPONENT_COMP_RET': 'BENZENE',
             'Energy_bool': False,
             'Pressure_Drop_bool': False,
+            'UseFugacity': False, # Feed is liquid or partly condensed at this T and P: gas fugacities do not apply, partial pressures as before
             'EnthalpyMode': 'NoMix', # Mix = real mixture enthalpy from Peng–Robinson EOS // NoMix = ideal/averaged enthalpy assumption
 
             'M': np.array([44.01e-3, 16.04e-3]), # Molar Mass ['BENZENE', 'TOLUENE'] (kg/mol)
@@ -469,6 +470,7 @@ Example3 = {
             'KEY_COMPONENT_COMP_RET': 'BENZENE',
             'Energy_bool': False,
             'Pressure_Drop_bool': False,
+            'UseFugacity': False, # Feed is liquid or partly condensed at this T and P: gas fugacities do not apply, partial pressures as before
             'EnthalpyMode': 'NoMix',
             # Mix = real mixture enthalpy from Peng–Robinson EOS // NoMix = ideal/averaged enthalpy assumption
 
@@ -588,6 +590,7 @@ Example6 = {
             'KEY_COMPONENT_COMP_RET': 'BENZENE',
             'Energy_bool': False,
             'Pressure_Drop_bool': False,
+            'UseFugacity': False, # Feed is liquid or partly condensed at this T and P: gas fugacities do not apply, partial pressures as before
             'EnthalpyMode': 'NoMix',
             # Mix = real mixture enthalpy from Peng–Robinson EOS // NoMix = ideal/averaged enthalpy assumption
 

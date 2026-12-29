@@ -10,6 +10,8 @@
 #   0.3          03-Mar-2025     Mariana Mello             Changes after add options of tube and shell methods
 #   0.4          23-Apr-2025     Mariana Mello             Update to fix error and add constraint Fmin
 #   0.5          12-May-2025     Mariana Mello             Changed name from 'pd' to 'm_p'
+#   0.6          29-Dec-2026     João Tupinambá            max_xret_proxy: minimum area of OptiMemm (never cuts a design
+#                                                          that meets the retentate limit) in place of the estimate
 ##################################################################################################################
 # INPUT: Define Constraints as def and return + or - values depending the > or < inequality
 ##################################################################################################################
@@ -32,7 +34,8 @@ Calculations_HFM_Area,
 Calculations_HFM_Recovery,
 Calculations_HFM_Nf,
 Calculations_HFM_Min_Thickness,
-Calculations_HFM_y_estimate
+Calculations_HFM_Min_Area_XR_Comp,
+Calculations_HFM_Cortes_Fugacidade
 )
 # from Common_Equations_HEX import Calculations_HEX_LMTD, Calculations_HEX_heatload
 # endregion
@@ -62,6 +65,10 @@ def LD_LB_UB(L,D,dfo_esp,Void_Frac,m_p):
 #     return vel_s
 
 def max_xret_proxy(L,D,dfo_esp,Void_Frac,m_p):
+    # Area below which no module brings the key component to its limit in the retentate: A_floor - Area <= 0.
+    # The limit is the one of the enumeration (MAX_COMP_RET AND MAX_REC_PERM[0]); X_RET_KEY_MAX_PROXY is not used.
+    # The permeance is S / esp, so there is one floor per wall thickness.
+    # With fugacity: Calculations_HFM_Cortes_Fugacidade; with partial pressures: Rayleigh floor.
     L = L.astype(np.float64)
     D = D.astype(np.float64)
     Void_Frac = Void_Frac.astype(np.float64)
@@ -72,16 +79,24 @@ def max_xret_proxy(L,D,dfo_esp,Void_Frac,m_p):
     Ntf = Calculations_HFM_Nf.Number_of_fibers(D, dfo, Void_Frac)
     Area = Ntf * pi * dfo * L
 
-
     Key_Comp_index = m_p['COMPONENTS'].index(m_p['KEY_COMPONENT_COMP_RET'])
-    y_end, x_r_min = Calculations_HFM_y_estimate.estimate_y_pc_multicomponent(Q=m_p['S'][:, None] / esp, A_t=Area, Pf=m_p['P_Feed'], Pp=m_p['P_Permeate'],
-                                                                     F_f=m_p['f_total'], x_feed=m_p['comp_f'], Key_Comp_index=Key_Comp_index)
+    x_max, loss_max = m_p['MAX_COMP_RET AND MAX_REC_PERM']
 
-    max_transfer = (m_p['S'][:, None] / esp) * Area * ((m_p['P_Feed'] * m_p['comp_f'])[:, None] - m_p['P_Permeate'] * y_end.T)
-    x_r = ((m_p['f_total']*m_p['comp_f'])[:, None] - max_transfer) / (m_p['f_total']-np.sum(max_transfer, axis=0, keepdims=True))
-    # fun_val = m_p['REC_MIN_PROXY'] - (max_transfer/m_p['U_Feed_Target'][:, None])[Key_Comp_index,:]
-    fun_val = x_r[Key_Comp_index,:] - m_p['X_RET_KEY_MAX_PROXY']
-    return fun_val
+    A_floor = np.zeros(Area.shape)
+    for e in np.unique(esp):
+        Q = np.asarray(m_p['S'], dtype=np.float64) / e
+        # Pressure ranges where the fugacity coefficients are sampled. A loss limit of 1 (no limit) would divide by
+        # zero in a diagnostic of the cut; the floor itself does not depend on it.
+        m_p_cut = {**m_p, 'Q': Q, 'MAX_LOSS_PERM': min(loss_max, 0.99), 'UseFugacity': m_p.get('UseFugacity', True),
+                   'EOS': m_p.get('EOS', 'PR'), 'MAX_DP_RET': m_p.get('MAX_DP_RET', 0.1 * m_p['P_Feed']),
+                   'MAX_P_PERM': m_p.get('MAX_P_PERM', m_p['P_Feed'])}
+        floor = Calculations_HFM_Cortes_Fugacidade.piso_area(m_p_cut, f'esp {e}', Key_Comp_index, x_max)
+        if floor is None:
+            floor = Calculations_HFM_Min_Area_XR_Comp.compute_rayleigh_area_floor(
+                Q=Q, Pf=m_p['P_Feed'], F_f=m_p['f_total'], x_feed=m_p['comp_f'], Key_Comp_index=Key_Comp_index,
+                x_key_max=x_max)[0]
+        A_floor[esp == e] = floor
+    return A_floor - Area
 
 def esp_LB_UB(L,D,dfo_esp,Void_Frac,m_p):
     # Lower and Upper bounds on L/Ds

@@ -7,6 +7,7 @@
 #   0.0          08-May-2025     Mariana Mello              Proposed
 #   0.1          26-Oct-2026     Mariana Mello              HFM outlet recalculated from optimal design variables;
 #                                                           m_p_prev argument, kmol/h conversion and T_f from HFM
+#   0.2          29-Dec-2026     João Tupinambá              Optimal variables read from one-element arrays
 
 ##################################################################################################################
 #endregion
@@ -25,11 +26,12 @@ def SU_DC_2FEEDS(results, m_p_prev, m_p):
     # m_p_prev: HFM Model_Parameters
     # m_p: DC_2FEEDS Model_Parameters (Feed 1 = permeate, Feed 2 = retentate)
 
-    L = float(results['L'])   # L = float(np.squeeze(results['L']).item())
-    D = float(results['D'])   # D = float(np.squeeze(results['D']).item())
-    Void_Frac = float(results['Void_Frac'])  # Void_Frac = float(np.squeeze(results['Void_Frac']).item())
-    dfo, esp = ast.literal_eval(results['dfo_esp'])  # dfo_esp_str = str(np.squeeze(results['dfo_esp']).item()) / dfo, esp = ast.literal_eval(dfo_esp_str)
-    
+    # The enumeration returns arrays with one element
+    L = float(np.squeeze(results['L']).item())
+    D = float(np.squeeze(results['D']).item())
+    Void_Frac = float(np.squeeze(results['Void_Frac']).item())
+    dfo, esp = ast.literal_eval(str(np.squeeze(results['dfo_esp']).item()))
+
     dfi = dfo - 2*esp
     Ntf = Calculations_HFM_Nf.Number_of_fibers(D, dfo, Void_Frac)
 
